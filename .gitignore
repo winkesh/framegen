@@ -1,0 +1,17 @@
+__pycache__/
+*.engine
+*.onnx
+!flow_fp32_s0.25.onnx
+dbg.onnx
+clips/
+clips_games/
+out/
+ref/
+data/
+ckpt/
+ckpt_hr/
+ckpt_w2/
+ckpt_hr_w2*/
+*.mp4
+*.webm
+*.log
