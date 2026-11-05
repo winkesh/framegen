@@ -26,8 +26,10 @@ void ck(cudaError_t e, const char* what) {
 #define CK(x) ck((x), #x)
 
 struct Logger : nvinfer1::ILogger {
+    std::string last_error;  // for the exception: the app may have no console to show stderr on
     void log(Severity s, const char* msg) noexcept override {
         if (s <= Severity::kWARNING) fprintf(stderr, "[TensorRT] %s\n", msg);
+        if (s <= Severity::kERROR) last_error = msg;
     }
 } logger;
 
@@ -173,7 +175,7 @@ Gen::Gen(const char* engine_path, ID3D11Texture2D* real0, ID3D11Texture2D* real1
     const std::vector<char> plan((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     p->runtime = nvinfer1::createInferRuntime(logger);
     p->engine = p->runtime->deserializeCudaEngine(plan.data(), plan.size());
-    if (!p->engine) throw std::runtime_error("engine failed to load (built for another GPU or TensorRT version?)");
+    if (!p->engine) throw std::runtime_error("engine failed to load (built for another GPU or TensorRT version?): " + logger.last_error);
     const auto d = p->engine->getTensorShape("i0");
     if (d.nbDims != 4 || d.d[1] != 3 || d.d[2] != FH || d.d[3] != FW)
         throw std::runtime_error("engine input is not 1x3x272x480 (rebuild it from an export_onnx.py ONNX)");

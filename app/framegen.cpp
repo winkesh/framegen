@@ -1,7 +1,9 @@
 // framegen.cpp: the real-time app. Captures the game window (Windows.Graphics.Capture) and shows it in a borderless,
 // topmost, click-through overlay exactly on top of it, measuring what that costs.
-//   framegen                  playing: Ctrl+Alt+F turns it on for the window in front and off again, Ctrl+Alt+Q quits.
-//                             Off while another window is in front, and off for good when the game closes.
+//   framegen                  playing (a tray icon, no window, dist/Framegen/Framegen.exe): Ctrl+Alt+F turns it on for the
+//                             window in front and off again, Ctrl+Alt+Q quits. Off while another window is in front, and
+//                             off for good when the game closes. Logs to framegen.log next to the exe as it runs: every
+//                             event, and every 10 s a line of fps, generation, latency, GPU power and temperature.
 //   framegen "<window title substring>" [seconds=20, 0 = until the hotkey] [gen|pass|dump] [delay_ms, 0 = ASAP]
 //            [engine=flow_fp16_s0.25_in4.engine]     scripted test run, ignores which window is in front
 //   gen:  for each new real frame B, generate the middle of (A, B), show it as soon as it is ready, and show B half a
@@ -34,10 +36,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdarg>
 #include <cwctype>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include "cut.h"
@@ -83,14 +87,139 @@ static HWND find_window(const std::wstring& part) {
     return c.found;
 }
 
+// everything the app says goes to the console (if there is one) and, when playing, to the log, flushed line by line
+static FILE* g_log;
+static void say(const char* fmt, ...) {
+    char b[1024];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(b, sizeof b, fmt, a);
+    va_end(a);
+    fputs(b, stdout);
+    if (g_log) {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        fprintf(g_log, "[%02d:%02d:%02d] %s", t.wHour, t.wMinute, t.wSecond, b);
+        fflush(g_log);
+    }
+}
+
+// the tray icon: all a user sees of the app when no game is running, and how errors reach them with no console
+constexpr UINT WM_TRAY = WM_APP + 1, IDM_LOG = 1, IDM_QUIT = 2;
+constexpr int HOTKEY_TOGGLE = 1, HOTKEY_QUIT = 2;
+static NOTIFYICONDATAW g_tray{};
+static std::wstring g_status = L"Off";
+static std::string g_log_path;
+static bool g_toggle, g_quit;  // set by the window procedure, handled by whichever loop is running
+
+static void tray_set(const std::wstring& status, bool on) {
+    g_status = status;
+    if (!g_tray.hWnd) return;
+    g_tray.uFlags = NIF_ICON | NIF_TIP;
+    g_tray.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(on ? 2 : 1));
+    swprintf(g_tray.szTip, 128, L"Framegen: %s", status.c_str());
+    Shell_NotifyIconW(NIM_MODIFY, &g_tray);
+}
+
+static void notify(const std::wstring& text) {
+    MessageBeep(MB_ICONWARNING);
+    if (!g_tray.hWnd) return;
+    g_tray.uFlags = NIF_INFO;
+    wcsncpy_s(g_tray.szInfoTitle, L"Framegen", _TRUNCATE);
+    wcsncpy_s(g_tray.szInfo, text.c_str(), _TRUNCATE);
+    g_tray.dwInfoFlags = NIIF_NONE;
+    Shell_NotifyIconW(NIM_MODIFY, &g_tray);
+}
+
+static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_HOTKEY:
+        (wp == HOTKEY_QUIT ? g_quit : g_toggle) = true;
+        return 0;
+    case WM_TRAY:
+        if (const UINT e = LOWORD(lp); e == WM_RBUTTONUP || e == WM_LBUTTONUP || e == WM_CONTEXTMENU) {
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, (L"Framegen: " + g_status).c_str());
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"In your game: Ctrl+Alt+F on/off, Ctrl+Alt+Q quit");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, IDM_LOG, L"Open log");
+            AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Quit");
+            POINT p;
+            GetCursorPos(&p);
+            SetForegroundWindow(w);  // or the menu won't close on a click elsewhere
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, w, nullptr);
+            PostMessageW(w, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+        }
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDM_QUIT) g_quit = true;
+        if (LOWORD(wp) == IDM_LOG) ShellExecuteA(nullptr, "open", g_log_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return 0;
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+
+// GPU power, temperature and load for the log, from a low-priority thread so a slow driver query can never delay a
+// frame. The NVIDIA driver installs nvml.dll; without it the log just leaves these out.
+struct GpuMonitor {
+    std::atomic<int> sum_mw{0}, samples{0}, temp{-1}, load{-1};
+    std::atomic<bool> stop{false};
+    std::thread thread;
+
+    GpuMonitor() {
+        HMODULE dll = LoadLibraryW(L"nvml.dll");
+        if (!dll) return;
+        using Init = int (*)();
+        using GetHandle = int (*)(unsigned, void**);
+        using GetPower = int (*)(void*, unsigned*);
+        using GetTemp = int (*)(void*, int, unsigned*);
+        struct Rates { unsigned gpu, memory; };
+        using GetRates = int (*)(void*, Rates*);
+        const auto init = (Init)GetProcAddress(dll, "nvmlInit_v2");
+        const auto handle = (GetHandle)GetProcAddress(dll, "nvmlDeviceGetHandleByIndex_v2");
+        const auto power = (GetPower)GetProcAddress(dll, "nvmlDeviceGetPowerUsage");
+        const auto temperature = (GetTemp)GetProcAddress(dll, "nvmlDeviceGetTemperature");
+        const auto rates = (GetRates)GetProcAddress(dll, "nvmlDeviceGetUtilizationRates");
+        void* dev = nullptr;
+        if (!init || !handle || !power || !temperature || !rates || init() != 0 || handle(0, &dev) != 0) return;
+        thread = std::thread([=, this] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            while (!stop) {
+                unsigned mw, t;
+                Rates r;
+                if (power(dev, &mw) == 0) {
+                    sum_mw += (int)mw;
+                    ++samples;
+                }
+                if (temperature(dev, 0, &t) == 0) temp = (int)t;
+                if (rates(dev, &r) == 0) load = (int)r.gpu;
+                Sleep(1000);
+            }
+        });
+    }
+    ~GpuMonitor() {
+        stop = true;
+        if (thread.joinable()) thread.join();
+    }
+    std::string line() {  // since the last call
+        const int n = samples.exchange(0), mw = sum_mw.exchange(0);
+        if (!n) return "GPU n/a";
+        char b[64];
+        snprintf(b, sizeof b, "GPU %.0f W, %d C, %d%% load", mw / 1000.0 / n, temp.load(), load.load());
+        return b;
+    }
+};
+static GpuMonitor* g_gpu;
+
 static void report(const char* name, std::vector<int64_t> v, double unit = 1e4) {  // default: 100 ns ticks -> ms
     if (v.empty()) {
-        printf("  %-28s no samples\n", name);
+        say("  %-28s no samples\n", name);
         return;
     }
     std::sort(v.begin(), v.end());
     auto at = [&](double q) { return v[std::min(v.size() - 1, (size_t)(q * v.size()))] / unit; };
-    printf("  %-28s median %6.2f  p95 %6.2f  p99 %6.2f  max %6.2f ms  (n=%zu)\n", name, at(0.5), at(0.95), at(0.99),
+    say("  %-28s median %6.2f  p95 %6.2f  p99 %6.2f  max %6.2f ms  (n=%zu)\n", name, at(0.5), at(0.95), at(0.99),
            v.back() / unit, v.size());
 }
 
@@ -120,8 +249,6 @@ static void save_raw(ID3D11DeviceContext* ctx, ID3D11Texture2D* staging, ID3D11T
     fclose(f);
     ctx->Unmap(staging, 0);
 }
-
-constexpr int HOTKEY_TOGGLE = 1, HOTKEY_QUIT = 2;
 
 struct Opts {
     int seconds;  // 0 = until the hotkey, and overlay hidden while another window is in front
@@ -171,9 +298,9 @@ static bool run(HWND game, const Opts& o) {
     winrt::check_hresult(interop->CreateForWindow(game, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item)));
     const auto size = item.Size();
     if (generating && (size.Width != 1920 || size.Height != 1080)) {
-        printf("\"%s\" is %dx%d; the engine needs 1920x1080 (set the game to borderless/fullscreen 1920x1080)\n",
+        say("\"%s\" is %dx%d; the engine needs 1920x1080 (set the game to borderless/fullscreen 1920x1080)\n",
                utf8(title).c_str(), size.Width, size.Height);
-        MessageBeep(MB_ICONWARNING);
+        notify(L"This window isn't 1920x1080. Set the game to borderless or fullscreen at 1920x1080, then press Ctrl+Alt+F.");
         return false;
     }
     RECT r;
@@ -248,14 +375,14 @@ static bool run(HWND game, const Opts& o) {
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm);
-    printf("%s \"%s\" %dx%d at (%ld,%ld), %s, display %lu Hz, D %s, %s, %d s\n", utf8(mode).c_str(), utf8(title).c_str(),
+    say("%s \"%s\" %dx%d at (%ld,%ld), %s, display %lu Hz, D %s, %s, %d s\n", utf8(mode).c_str(), utf8(title).c_str(),
            size.Width, size.Height, r.left, r.top, utf8(ad.Description).c_str(), dm.dmDisplayFrequency,
            fixed_delay ? (std::to_string(fixed_delay / 1e4) + " ms").c_str() : "none (ASAP)",
            generating ? engine.c_str() : "no engine", seconds);
-    printf("  %s, hold %.2f, tearing %s\n", o.prio.c_str(), hold, tearing ? "on" : "off");
+    say("  %s, hold %.2f, tearing %s\n", o.prio.c_str(), hold, tearing ? "on" : "off");
     QUERY_USER_NOTIFICATION_STATE qs;
     if (SUCCEEDED(SHQueryUserNotificationState(&qs)) && qs == QUNS_RUNNING_D3D_FULL_SCREEN)
-        printf("  warning: Windows reports exclusive fullscreen; if the badge doesn't show, set the game to borderless\n");
+        say("  warning: Windows reports exclusive fullscreen; if the badge doesn't show, set the game to borderless\n");
 
     auto pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(rtdev, FMT, 2, size);
     auto session = pool.CreateCaptureSession(item);
@@ -282,6 +409,9 @@ static bool run(HWND game, const Opts& o) {
     std::vector<float> thumbs[2];
     for (auto& t : thumbs) t.resize(3 * CutDetector::N);
     std::vector<int64_t> recent_lat;  // real frame -> screen since the last standby decision
+    std::vector<int64_t> hb_lat, hb_gen;  // since the last log line, with the counters below
+    int hb_frames = 0, hb_presents = 0, hb_cuts = 0, hb_late = 0;
+    int64_t hb_gap = 0, hb_t = now_100ns();
     auto poll = [&] {
         DXGI_FRAME_STATISTICS st;
         if (FAILED(sc->GetFrameStatistics(&st))) {
@@ -290,8 +420,10 @@ static bool run(HWND game, const Opts& o) {
         }
         const int64_t t = qpc_to_100ns(st.SyncQPCTime.QuadPart);
         if (displayed.emplace(st.PresentCount, t).second)
-            if (auto it = presents.find(st.PresentCount); it != presents.end() && !it->second.generated)
+            if (auto it = presents.find(st.PresentCount); it != presents.end() && !it->second.generated) {
                 recent_lat.push_back(t - it->second.content_t);
+                hb_lat.push_back(t - it->second.content_t);
+            }
     };
     int badge_presents = 0, badge_frames = 0;
     int64_t badge_t = 0;
@@ -304,6 +436,7 @@ static bool run(HWND game, const Opts& o) {
         d2->EndDraw();
         sc->Present(0, tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
         ++badge_presents;
+        ++hb_presents;
         UINT id = 0;
         sc->GetLastPresentCount(&id);
         presents[id] = {p.content_t, p.at, now_100ns(), p.generated};
@@ -342,11 +475,11 @@ static bool run(HWND game, const Opts& o) {
         const double game_fps = frame_t.size() > 1 ? (frame_t.size() - 1) * 1e7 / (frame_t.back() - frame_t.front()) : 0;
         int64_t longest_gap = 0;
         for (size_t i = 1; i < frame_t.size(); ++i) longest_gap = std::max(longest_gap, frame_t[i] - frame_t[i - 1]);
-        printf("  game frames %zu (%.1f fps), longest gap %.0f ms, skipped as stale %d, stats failures %d, scene cuts %d, late middles %d, standby %s\n",
+        say("  game frames %zu (%.1f fps), longest gap %.0f ms, skipped as stale %d, stats failures %d, scene cuts %d, late middles %d, standby %s\n",
                frame_t.size(), game_fps, longest_gap / 1e4, skipped, stats_fail, n_cuts, n_late, standby ? "on" : "off");
-        printf("  on screen: %d real + %d generated = %.1f fps shown\n", shown_real, shown_gen, (shown_real + shown_gen) / elapsed);
+        say("  on screen: %d real + %d generated = %.1f fps shown\n", shown_real, shown_gen, (shown_real + shown_gen) / elapsed);
         if (n_spacing)
-            printf("  spacing on screen: 1 refresh %.0f%%, 2 refreshes %.0f%%, 3 refreshes %.0f%%, 4+ %.0f%%\n",
+            say("  spacing on screen: 1 refresh %.0f%%, 2 refreshes %.0f%%, 3 refreshes %.0f%%, 4+ %.0f%%\n",
                    100.0 * spacing[0] / n_spacing, 100.0 * spacing[1] / n_spacing, 100.0 * spacing[2] / n_spacing,
                    100.0 * spacing[3] / n_spacing);
         report("game frame -> our loop", arrive);
@@ -366,7 +499,8 @@ static bool run(HWND game, const Opts& o) {
     };
 
     const bool follow_focus = seconds == 0;
-    bool stop = false, quit = false, visible = true;
+    bool stop = false, visible = true;
+    tray_set(L"On in " + std::wstring(title), true);
     int rate_frames = 0;  // game frames (stale ones too) since rate_t, for standby
     int64_t rate_t = now_100ns();
     const int64_t start = now_100ns(), end = seconds ? start + seconds * 10'000'000LL : INT64_MAX;
@@ -376,6 +510,14 @@ static bool run(HWND game, const Opts& o) {
                 ShowWindow(ov, front ? SW_SHOWNOACTIVATE : SW_HIDE);
                 visible = front;
                 have_prev = false;
+                say("  %s\n", front ? "game back in front: showing again" : "another window in front: paused");
+                tray_set(front ? L"On in " + std::wstring(title) : L"Paused (game not in front)", front);
+                hb_t = now_100ns();
+                hb_frames = hb_presents = hb_cuts = hb_late = 0;
+                hb_gap = 0;
+                hb_lat.clear();
+                hb_gen.clear();
+                recent_lat.clear();
                 for (auto& p : queue) p.active = false;
             }
         }
@@ -391,12 +533,10 @@ static bool run(HWND game, const Opts& o) {
         }
         MsgWaitForMultipleObjects(n_waits, waits, FALSE, 5, QS_ALLINPUT);
         MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_HOTKEY) {
-                stop = true;
-                quit = msg.wParam == HOTKEY_QUIT;
-            }
-            DispatchMessageW(&msg);
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        if (g_toggle || g_quit) {
+            stop = true;
+            g_toggle = false;
         }
         poll();
         for (auto& p : queue)  // [0] before [1]: the middle always goes out before its real frame
@@ -415,8 +555,8 @@ static bool run(HWND game, const Opts& o) {
             continue;
         }
         if (const auto cs = frame.ContentSize(); generating && (cs.Width != size.Width || cs.Height != size.Height)) {
-            printf("the window changed to %dx%d; turning off (the engine needs 1920x1080)\n", cs.Width, cs.Height);
-            MessageBeep(MB_ICONWARNING);
+            say("the window changed to %dx%d; turning off (the engine needs 1920x1080)\n", cs.Width, cs.Height);
+            notify(L"The game left 1920x1080, so Framegen turned off.");
             frame.Close();
             break;
         }
@@ -425,6 +565,8 @@ static bool run(HWND game, const Opts& o) {
         const int64_t t0 = now_100ns(), ft = frame.SystemRelativeTime().count();
         const int64_t prev_t = last_ft ? last_ft : ft;
         last_ft = ft;
+        ++hb_frames;
+        hb_gap = std::max(hb_gap, ft - prev_t);
         winrt::com_ptr<ID3D11Texture2D> tex;
         winrt::check_hresult(frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>()
                                  ->GetInterface(IID_PPV_ARGS(tex.put())));
@@ -464,7 +606,8 @@ static bool run(HWND game, const Opts& o) {
             if (generating && o.standby_allowed && !fixed_delay && (standby ? fps < 0.96 * half : excess > 1.5 * refresh)) {
                 standby = !standby;
                 have_prev = false;
-                printf("  game at %.0f fps: standby %s\n", fps, standby ? "on (real frames only)" : "off (generating)");
+                say("  game at %.0f fps: standby %s\n", fps, standby ? "on (real frames only)" : "off (generating)");
+                tray_set(standby ? L"Standby (game too fast for 2x)" : L"On in " + std::wstring(title), !standby);
             }
             recent_lat.clear();
             rate_t = t0;
@@ -478,6 +621,22 @@ static bool run(HWND game, const Opts& o) {
             }
         }
         if (t0 - report_t >= 3'000'000'000LL) print_report();  // every 5 minutes
+        if (g_log && t0 - hb_t >= 100'000'000) {  // the log's running line, every 10 s
+            auto med = [](std::vector<int64_t>& v) {
+                if (v.empty()) return (int64_t)0;
+                std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                return v[v.size() / 2];
+            };
+            const double s = (t0 - hb_t) / 1e7;
+            say("game %.1f fps, shown %.1f fps, generation %.2f ms, real->screen %.1f ms, longest gap %.0f ms, cuts %d, late %d, standby %s, %s\n",
+                hb_frames / s, hb_presents / s, med(hb_gen) / 1e3, med(hb_lat) / 1e4, hb_gap / 1e4, hb_cuts, hb_late,
+                standby ? "on" : "off", g_gpu ? g_gpu->line().c_str() : "GPU n/a");
+            hb_t = t0;
+            hb_frames = hb_presents = hb_cuts = hb_late = 0;
+            hb_gap = 0;
+            hb_lat.clear();
+            hb_gen.clear();
+        }
 
         const bool do_gen = generating && !standby;
         bool mid_shown = false;
@@ -486,6 +645,7 @@ static bool run(HWND game, const Opts& o) {
             if (have_prev) {
                 gen->generate(1 - cur, cur);
                 gen_us.push_back((int64_t)(gen->last_gpu_ms() * 1000));
+                hb_gen.push_back(gen_us.back());
                 if (const int64_t gap = ft - prev_t; gap > 0 && gap < 1'000'000)  // ignore hitches over 100 ms
                     interval = interval ? (interval * 9 + gap) / 10 : gap;
             }
@@ -495,6 +655,8 @@ static bool run(HWND game, const Opts& o) {
                 const bool late = interval && gen_us.back() * 10 > interval * 3 / 4;  // us -> 100 ns ticks
                 n_cuts += cut;
                 n_late += late && !cut;
+                hb_cuts += cut;
+                hb_late += late && !cut;
                 if (mode == L"dump" && dumped < 3 && t0 - start > 30'000'000) {
                     const std::string p = "out/dump" + std::to_string(dumped++);
                     save_raw(ctx.get(), staging.get(), real[1 - cur].get(), p + "_a.bgra");
@@ -524,8 +686,9 @@ static bool run(HWND game, const Opts& o) {
     DestroyWindow(ov);
     CloseHandle(timer);
     print_report();
-    if (!IsWindow(game)) printf("the game closed; turning off\n");
-    return quit;
+    if (!IsWindow(game)) say("the game closed; turning off\n");
+    tray_set(L"Off", false);
+    return g_quit;
 }
 
 static std::string exe_dir() {
@@ -535,14 +698,33 @@ static std::string exe_dir() {
     return utf8(s.substr(0, s.find_last_of(L'\\') + 1));
 }
 
-// the window to turn on for: whatever is in front, unless that's the desktop, the taskbar or our own console
-static HWND front_window() {
+// the window to turn on for: whatever is in front, unless that's the desktop, the taskbar, the tray or our own console
+static HWND front_window(HWND self) {
     HWND w = GetAncestor(GetForegroundWindow(), GA_ROOT);
     wchar_t cls[64] = L"";
     if (w) GetClassNameW(w, cls, 64);
     const std::wstring c = cls;
-    const bool shell = c == L"Progman" || c == L"WorkerW" || c == L"Shell_TrayWnd" || c == L"Shell_SecondaryTrayWnd";
-    return !w || shell || w == GetConsoleWindow() ? nullptr : w;
+    const bool shell = c == L"Progman" || c == L"WorkerW" || c == L"Shell_TrayWnd" || c == L"Shell_SecondaryTrayWnd" ||
+                       c == L"NotifyIconOverflowWindow" || c == L"TopLevelWindowForOverflowXamlIsland";
+    return !w || shell || w == self || w == GetConsoleWindow() ? nullptr : w;
+}
+
+static std::string g_exe_dir;
+
+// starts the log next to the exe; a long history moves to framegen.old.log so it can't grow without limit
+static void open_log() {
+    g_log_path = g_exe_dir + "framegen.log";
+    if (WIN32_FILE_ATTRIBUTE_DATA a; GetFileAttributesExA(g_log_path.c_str(), GetFileExInfoStandard, &a) && a.nFileSizeLow > 5'000'000)
+        MoveFileExA(g_log_path.c_str(), (g_exe_dir + "framegen.old.log").c_str(), MOVEFILE_REPLACE_EXISTING);
+    g_log = _fsopen(g_log_path.c_str(), "a", _SH_DENYNO);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    if (g_log) say("=== Framegen started, %04d-%02d-%02d\n", t.wYear, t.wMonth, t.wDay);
+}
+
+// a failure before the tray exists has nowhere to go without a console
+static void fatal(const std::wstring& text) {
+    if (!GetConsoleWindow()) MessageBoxW(nullptr, text.c_str(), L"Framegen", MB_ICONERROR);
 }
 
 int wmain(int argc, wchar_t** argv) try {
@@ -551,12 +733,17 @@ int wmain(int argc, wchar_t** argv) try {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     arrived = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_exe_dir = exe_dir();
 
     Opts o;
     o.seconds = argc > 2 ? _wtoi(argv[2]) : argc > 1 ? 20 : 0;
     o.mode = argc > 3 ? argv[3] : L"gen";
     o.fixed_delay = argc > 4 ? (int64_t)(_wtof(argv[4]) * 1e4) : 0;
-    o.engine = argc > 5 ? utf8(argv[5]) : exe_dir() + "..\\..\\flow_fp16_s0.25_in4.engine";
+    // next to the exe in the app folder, in the repo root for a build-folder exe
+    const std::string engine_name = "flow_fp16_s0.25_in4.engine";
+    o.engine = argc > 5 ? utf8(argv[5])
+               : GetFileAttributesA((g_exe_dir + engine_name).c_str()) != INVALID_FILE_ATTRIBUTES ? g_exe_dir + engine_name
+                                                                                                  : g_exe_dir + "..\\..\\" + engine_name;
 
     // schedule our short GPU bursts ahead of the game's (WDDM process priority covers D3D and CUDA alike) and wake
     // our thread promptly when a frame arrives. Only the REALTIME GPU class jumps the game's queued work: measured on a
@@ -586,51 +773,86 @@ int wmain(int argc, wchar_t** argv) try {
     const char* auto_env = getenv("FRAMEGEN_AUTO");
     o.standby_allowed = !(auto_env && strcmp(auto_env, "0") == 0);
 
-    const bool hotkeys = RegisterHotKey(nullptr, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F') &&
-                         RegisterHotKey(nullptr, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q');
-    if (argc > 1) {  // scripted test run
+    if (argc > 1) {  // scripted test run: console output only, no tray or log
         HWND game = find_window(argv[1]);
         if (!game) {
-            printf("no visible window title contains \"%s\"\n", utf8(argv[1]).c_str());
+            say("no visible window title contains \"%s\"\n", utf8(argv[1]).c_str());
             return 1;
         }
         run(game, o);
         return 0;
     }
-    if (!hotkeys) {
-        printf("can't register Ctrl+Alt+F / Ctrl+Alt+Q: is framegen already running?\n");
+
+    HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\framegen_app");
+    if (!single || GetLastError() == ERROR_ALREADY_EXISTS) {
+        say("Framegen is already running\n");
+        fatal(L"Framegen is already running. Look for its icon by the clock.");
+        return 0;
+    }
+    open_log();
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = app_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"framegen_app";
+    RegisterClassExW(&wc);
+    HWND app = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Framegen", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!RegisterHotKey(app, HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F') ||
+        !RegisterHotKey(app, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q')) {
+        say("can't register Ctrl+Alt+F / Ctrl+Alt+Q: another program is using them\n");
+        fatal(L"Another program is using Ctrl+Alt+F or Ctrl+Alt+Q, so Framegen can't start.");
         return 1;
     }
-    printf("framegen ready. In your game: Ctrl+Alt+F = on/off, Ctrl+Alt+Q = quit.\n"
-           "Set the game to borderless (or fullscreen) 1920x1080 with an fps cap. A green badge shows top-left when it's on.\n");
-    for (MSG msg; GetMessageW(&msg, nullptr, 0, 0) > 0;) {
-        if (msg.message != WM_HOTKEY) {
-            DispatchMessageW(&msg);
-            continue;
-        }
-        if (msg.wParam == HOTKEY_QUIT) break;
-        HWND game = front_window();
+    g_tray.cbSize = sizeof(g_tray);
+    g_tray.hWnd = app;
+    g_tray.uID = 1;
+    g_tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_tray.uCallbackMessage = WM_TRAY;
+    g_tray.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+    wcsncpy_s(g_tray.szTip, L"Framegen: Off", _TRUNCATE);
+    Shell_NotifyIconW(NIM_ADD, &g_tray);
+    GpuMonitor gpu;
+    g_gpu = &gpu;
+
+    say("ready. In your game: Ctrl+Alt+F = on/off, Ctrl+Alt+Q = quit.\n");
+    g_tray.uFlags = NIF_INFO;
+    wcsncpy_s(g_tray.szInfoTitle, L"Framegen is ready", _TRUNCATE);
+    wcsncpy_s(g_tray.szInfo, L"In your game (borderless 1920x1080, fps capped): Ctrl+Alt+F on/off, Ctrl+Alt+Q quit.", _TRUNCATE);
+    g_tray.dwInfoFlags = NIIF_NONE;
+    Shell_NotifyIconW(NIM_MODIFY, &g_tray);
+
+    for (MSG msg; !g_quit && GetMessageW(&msg, nullptr, 0, 0) > 0;) {
+        DispatchMessageW(&msg);
+        if (!g_toggle) continue;
+        g_toggle = false;
+        HWND game = front_window(app);
         if (!game) {
-            printf("click into your game first, then press Ctrl+Alt+F\n");
-            MessageBeep(MB_ICONWARNING);
+            say("hotkey pressed with no game in front\n");
+            notify(L"Click into your game first, then press Ctrl+Alt+F.");
             continue;
         }
         try {  // one bad session (a protected window, a lost device) shouldn't take the app down
             if (run(game, o)) break;
         } catch (const std::exception& e) {
-            printf("error: %s\n", e.what());
-            MessageBeep(MB_ICONWARNING);
+            say("error: %s\n", e.what());
+            notify(L"Framegen couldn't turn on. See the log (tray icon, Open log).");
+            tray_set(L"Off", false);
         } catch (const winrt::hresult_error& e) {
-            printf("error 0x%08lx: %s\n", (unsigned long)e.code(), utf8(e.message().c_str()).c_str());
-            MessageBeep(MB_ICONWARNING);
+            say("error 0x%08lx: %s\n", (unsigned long)e.code(), utf8(e.message().c_str()).c_str());
+            notify(L"Framegen couldn't turn on. See the log (tray icon, Open log).");
+            tray_set(L"Off", false);
         }
-        printf("off. Ctrl+Alt+F to turn on again, Ctrl+Alt+Q to quit.\n");
+        say("off\n");
     }
+    say("quit\n");
+    Shell_NotifyIconW(NIM_DELETE, &g_tray);
+    g_gpu = nullptr;
     return 0;
 } catch (const std::exception& e) {
-    printf("error: %s\n", e.what());
+    say("error: %s\n", e.what());
+    fatal(L"Framegen hit an error: " + std::wstring(winrt::to_hstring(e.what()).c_str()));
     return 1;
 } catch (const winrt::hresult_error& e) {
-    printf("error 0x%08lx: %s\n", (unsigned long)e.code(), utf8(e.message().c_str()).c_str());
+    say("error 0x%08lx: %s\n", (unsigned long)e.code(), utf8(e.message().c_str()).c_str());
+    fatal(L"Framegen hit an error: " + std::wstring(e.message().c_str()));
     return 1;
 }
