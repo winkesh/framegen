@@ -84,6 +84,14 @@ class Net(nn.Module):
         return outs, flow, mask
 
 
+def load_net(path, device="cuda"):
+    # Net with the width the checkpoint was trained at (block 0's first conv has ch(192) // 2 outputs)
+    sd = torch.load(path, map_location=device)
+    net = Net(sd["blocks.0.down.0.0.weight"].shape[0] * 2 / 192).to(device)
+    net.load_state_dict(sd)
+    return net
+
+
 class Triplets(Dataset):
     def __init__(self, root, listfile, train):
         self.seq = Path(root) / "sequences"

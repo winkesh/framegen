@@ -1,0 +1,222 @@
+// gen.cu: see gen.h. D3D11 BGRA textures are read and written in place through CUDA surface objects:
+// real frame -> 1/4-res planar float (the net's own bilinear downscale, done here) -> TensorRT flow net -> warp + blend
+// straight from the two real textures into the output texture, all on one CUDA stream.
+#include "gen.h"
+#include <d3d11.h>
+#include <cuda_runtime.h>
+#include <cuda_d3d11_interop.h>
+#include <NvInfer.h>
+#include <cstdio>
+#include <fstream>
+#include <initializer_list>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr int W = 1920, H = 1080, HP = 1088;  // the net sees the frame padded to 1088 rows (replicating the last row)
+constexpr int FW = W / 4, FH = HP / 4;        // net input + flow resolution
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+#define CK(x) ck((x), #x)
+
+struct Logger : nvinfer1::ILogger {
+    void log(Severity s, const char* msg) noexcept override {
+        if (s <= Severity::kWARNING) fprintf(stderr, "[TensorRT] %s\n", msg);
+    }
+} logger;
+
+__device__ float3 px(cudaSurfaceObject_t s, int x, int y) {  // B, G, R in [0, 1] (cv2 channel order, as trained)
+    const uchar4 p = surf2Dread<uchar4>(s, x * 4, y);
+    return make_float3(p.x / 255.f, p.y / 255.f, p.z / 255.f);
+}
+
+__device__ float3 lerp3(float3 a, float3 b, float t) {
+    return make_float3(a.x * (1.f - t) + b.x * t, a.y * (1.f - t) + b.y * t, a.z * (1.f - t) + b.z * t);
+}
+
+// BGRA8 texture -> 1/4-res planar B, G, R floats, exactly F.interpolate(pad(x), 0.25, bilinear, align_corners=False):
+// output pixel i samples at 4i + 1.5, i.e. halfway between source pixels 4i+1 and 4i+2 in each direction;
+// padded rows (>= H) are row H-1
+__global__ void to_quarter(cudaSurfaceObject_t src, float* __restrict__ dst) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= FW || y >= FH) return;
+    const int x0 = 4 * x + 1, y0 = min(4 * y + 1, H - 1), y1 = min(4 * y + 2, H - 1);
+    const float3 v = lerp3(lerp3(px(src, x0, y0), px(src, x0 + 1, y0), 0.5f),
+                           lerp3(px(src, x0, y1), px(src, x0 + 1, y1), 0.5f), 0.5f);
+    const int o = y * FW + x, plane = FH * FW;
+    dst[o] = v.x;
+    dst[plane + o] = v.y;
+    dst[2 * plane + o] = v.z;
+}
+
+// bilinear sample of the low-res planar plane p at (x, y) >= 0, like fused_warp.cu's Taps
+__device__ float lo(const float* __restrict__ p, float x, float y) {
+    const int x0 = (int)x, y0 = (int)y, x1 = min(x0 + 1, FW - 1), y1 = min(y0 + 1, FH - 1);
+    const float ax = x - x0, ay = y - y0;
+    const float top = p[y0 * FW + x0] * (1.f - ax) + p[y0 * FW + x1] * ax;
+    const float bot = p[y1 * FW + x0] * (1.f - ax) + p[y1 * FW + x1] * ax;
+    return top * (1.f - ay) + bot * ay;
+}
+
+// bilinear sample of a real frame at (x, y), clamped into the 1080 real rows: identical to sampling the
+// 1088-row padded frame, whose extra rows repeat row H-1
+__device__ float3 sample(cudaSurfaceObject_t s, float x, float y) {
+    x = fminf(fmaxf(x, 0.f), W - 1.f);
+    y = fminf(fmaxf(y, 0.f), H - 1.f);
+    const int x0 = (int)x, y0 = (int)y, x1 = min(x0 + 1, W - 1), y1 = min(y0 + 1, H - 1);
+    const float ax = x - x0, ay = y - y0;
+    return lerp3(lerp3(px(s, x0, y0), px(s, x1, y0), ax), lerp3(px(s, x0, y1), px(s, x1, y1), ax), ay);
+}
+
+__device__ unsigned char to_u8(float v) { return (unsigned char)__float2int_rn(fminf(fmaxf(v, 0.f), 1.f) * 255.f); }
+
+// fused_warp.cu's math on BGRA textures: upsample flow + mask (bilinear, align_corners=False), backward-warp both real
+// frames (grid_sample bilinear, border, align_corners=True), blend by sigmoid(mask), write BGRA
+__global__ void warp(cudaSurfaceObject_t img0, cudaSurfaceObject_t img1, const float* __restrict__ flow,
+                     const float* __restrict__ mask, cudaSurfaceObject_t out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const float sx = fmaxf((x + 0.5f) * ((float)FW / W) - 0.5f, 0.f);
+    const float sy = fmaxf((y + 0.5f) * ((float)FH / HP) - 0.5f, 0.f);
+    const int plane = FH * FW;
+    const float kx = (float)W / FW, ky = (float)HP / FH;
+    const float f0x = lo(flow, sx, sy) * kx, f0y = lo(flow + plane, sx, sy) * ky;
+    const float f1x = lo(flow + 2 * plane, sx, sy) * kx, f1y = lo(flow + 3 * plane, sx, sy) * ky;
+    const float m = 1.f / (1.f + expf(-lo(mask, sx, sy)));
+    const float3 v = lerp3(sample(img1, x + f1x, y + f1y), sample(img0, x + f0x, y + f0y), m);
+    surf2Dwrite(make_uchar4(to_u8(v.x), to_u8(v.y), to_u8(v.z), 255), out, x * 4, y);
+}
+
+dim3 grid(int w, int h, dim3 b) { return dim3((w + b.x - 1) / b.x, (h + b.y - 1) / b.y); }
+const dim3 BLOCK(32, 8);
+
+}  // namespace
+
+struct Gen::Impl {
+    cudaStream_t s{};
+    cudaGraphicsResource* res[3]{};  // real0, real1, out
+    cudaArray_t array[3]{};          // the mapped array each surface object was made for
+    cudaSurfaceObject_t surf[3]{};
+    float *quarter[2]{}, *flow{}, *mask{};
+    cudaEvent_t ev0{}, ev1{};
+    nvinfer1::IRuntime* runtime{};
+    nvinfer1::ICudaEngine* engine{};
+    nvinfer1::IExecutionContext* ctx{};
+    cudaGraphExec_t graph[2]{};  // the net, one per direction (index = cur slot): one launch per frame
+
+    void net(int prev, int cur) {
+        ctx->setTensorAddress("i0", quarter[prev]);
+        ctx->setTensorAddress("i1", quarter[cur]);
+        if (!ctx->enqueueV3(s)) throw std::runtime_error("TensorRT enqueueV3 failed");
+    }
+
+    // map textures for this stream's work (one call, one sync with D3D); a surface object is remade only if its array moved
+    void map(std::initializer_list<int> ids) {
+        std::vector<cudaGraphicsResource*> r;
+        for (int i : ids) r.push_back(res[i]);
+        CK(cudaGraphicsMapResources((int)r.size(), r.data(), s));
+        for (int i : ids) {
+            cudaArray_t a;
+            CK(cudaGraphicsSubResourceGetMappedArray(&a, res[i], 0, 0));
+            if (a == array[i]) continue;
+            if (surf[i]) CK(cudaDestroySurfaceObject(surf[i]));
+            cudaResourceDesc d{};
+            d.resType = cudaResourceTypeArray;
+            d.res.array.array = a;
+            CK(cudaCreateSurfaceObject(&surf[i], &d));
+            array[i] = a;
+        }
+    }
+
+    void unmap(std::initializer_list<int> ids) {
+        std::vector<cudaGraphicsResource*> r;
+        for (int i : ids) r.push_back(res[i]);
+        CK(cudaGraphicsUnmapResources((int)r.size(), r.data(), s));
+    }
+};
+
+Gen::Gen(const char* engine_path, ID3D11Texture2D* real0, ID3D11Texture2D* real1, ID3D11Texture2D* out) : p(new Impl) {
+    CK(cudaSetDevice(0));
+    int least, greatest;
+    CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+    CK(cudaStreamCreateWithPriority(&p->s, cudaStreamNonBlocking, greatest));
+    CK(cudaEventCreate(&p->ev0));
+    CK(cudaEventCreate(&p->ev1));
+    ID3D11Texture2D* tex[3] = {real0, real1, out};
+    for (int i = 0; i < 3; ++i)
+        CK(cudaGraphicsD3D11RegisterResource(&p->res[i], tex[i], cudaGraphicsRegisterFlagsSurfaceLoadStore));
+    for (auto** b : {&p->quarter[0], &p->quarter[1]}) CK(cudaMalloc(b, 3 * FH * FW * sizeof(float)));
+    CK(cudaMalloc(&p->flow, 4 * FH * FW * sizeof(float)));
+    CK(cudaMalloc(&p->mask, FH * FW * sizeof(float)));
+
+    std::ifstream f(engine_path, std::ios::binary);
+    if (!f) throw std::runtime_error(std::string("can't open engine ") + engine_path);
+    const std::vector<char> plan((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    p->runtime = nvinfer1::createInferRuntime(logger);
+    p->engine = p->runtime->deserializeCudaEngine(plan.data(), plan.size());
+    if (!p->engine) throw std::runtime_error("engine failed to load (built for another GPU or TensorRT version?)");
+    const auto d = p->engine->getTensorShape("i0");
+    if (d.nbDims != 4 || d.d[1] != 3 || d.d[2] != FH || d.d[3] != FW)
+        throw std::runtime_error("engine input is not 1x3x272x480 (rebuild it from an export_onnx.py ONNX)");
+    p->ctx = p->engine->createExecutionContext();
+    p->ctx->setTensorAddress("flow", p->flow);
+    p->ctx->setTensorAddress("mask", p->mask);
+}
+
+Gen::~Gen() {
+    for (auto g : p->graph)
+        if (g) cudaGraphExecDestroy(g);
+    delete p->ctx;
+    delete p->engine;
+    delete p->runtime;
+    for (auto sf : p->surf)
+        if (sf) cudaDestroySurfaceObject(sf);
+    for (auto* r : p->res)
+        if (r) cudaGraphicsUnregisterResource(r);
+    for (void* b : {(void*)p->quarter[0], (void*)p->quarter[1], (void*)p->flow, (void*)p->mask}) cudaFree(b);
+    cudaEventDestroy(p->ev0);
+    cudaEventDestroy(p->ev1);
+    cudaStreamDestroy(p->s);
+    delete p;
+}
+
+void Gen::load(int slot) {
+    CK(cudaEventRecord(p->ev0, p->s));
+    p->map({slot});
+    to_quarter<<<grid(FW, FH, BLOCK), BLOCK, 0, p->s>>>(p->surf[slot], p->quarter[slot]);
+    CK(cudaGetLastError());
+    p->unmap({slot});
+}
+
+void Gen::generate(int prev, int cur) {
+    if (p->graph[cur]) {
+        CK(cudaGraphLaunch(p->graph[cur], p->s));
+    } else {
+        // first frame in this direction: a plain run (also TensorRT's warm-up, which capture needs), then capture
+        p->net(prev, cur);
+        CK(cudaStreamSynchronize(p->s));
+        CK(cudaStreamBeginCapture(p->s, cudaStreamCaptureModeThreadLocal));
+        p->net(prev, cur);
+        cudaGraph_t g;
+        CK(cudaStreamEndCapture(p->s, &g));
+        CK(cudaGraphInstantiate(&p->graph[cur], g, 0));
+        CK(cudaGraphDestroy(g));
+    }
+    p->map({prev, cur, 2});
+    warp<<<grid(W, H, BLOCK), BLOCK, 0, p->s>>>(p->surf[prev], p->surf[cur], p->flow, p->mask, p->surf[2]);
+    CK(cudaGetLastError());
+    p->unmap({prev, cur, 2});
+    CK(cudaEventRecord(p->ev1, p->s));
+}
+
+float Gen::last_gpu_ms() {
+    float ms = 0;
+    CK(cudaEventSynchronize(p->ev1));
+    CK(cudaEventElapsedTime(&ms, p->ev0, p->ev1));
+    return ms;
+}

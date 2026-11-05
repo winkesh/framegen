@@ -9,7 +9,9 @@ static void check(const torch::Tensor& t, int64_t channels, const char* name) {
     TORCH_CHECK(t.dim() == 4 && t.size(0) == 1 && t.size(1) == channels, name, " must be 1x", channels, "xHxW");
 }
 
-static torch::Tensor fused_warp_py(torch::Tensor img0, torch::Tensor img1, torch::Tensor flow, torch::Tensor mask) {
+// stream: torch.cuda.current_stream().cuda_stream; the default 0 is PyTorch's default (legacy) stream
+static torch::Tensor fused_warp_py(torch::Tensor img0, torch::Tensor img1, torch::Tensor flow, torch::Tensor mask,
+                                   int64_t stream) {
     check(img0, 3, "img0");
     check(img1, 3, "img1");
     check(flow, 4, "flow");
@@ -23,11 +25,14 @@ static torch::Tensor fused_warp_py(torch::Tensor img0, torch::Tensor img1, torch
 
     const at::OptionalDeviceGuard guard(img0.device());
     auto out = torch::empty_like(img0);
-    fused_warp(img0.data_ptr<float>(), img1.data_ptr<float>(), flow.data_ptr<float>(), mask.data_ptr<float>(),
-               out.data_ptr<float>(), H, W, h, w);
+    const int err = fused_warp(img0.data_ptr<float>(), img1.data_ptr<float>(), flow.data_ptr<float>(),
+                               mask.data_ptr<float>(), out.data_ptr<float>(), H, W, h, w, (void*)stream);
+    TORCH_CHECK(err == 0, "fused_warp launch failed: cudaError ", err);
     return out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("fused_warp", &fused_warp_py, "upsample flow/mask + warp both frames + blend, in one pass");
+    m.def("fused_warp", &fused_warp_py, "upsample flow/mask + warp both frames + blend, in one pass",
+          pybind11::arg("img0"), pybind11::arg("img1"), pybind11::arg("flow"), pybind11::arg("mask"),
+          pybind11::arg("stream") = 0);
 }

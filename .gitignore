@@ -2,6 +2,13 @@ __pycache__/
 *.engine
 *.onnx
 !flow_fp32_s0.25.onnx
+!flow_fp32_s0.25_in4.onnx
+!flow_fp32_w0.75_s0.25_in4.onnx
+*.calib
+third_party/
+nvof.dll
+nvof.lib
+nvof.exp
 dbg.onnx
 clips/
 clips_games/
@@ -15,3 +22,4 @@ ckpt_hr_w2*/
 *.mp4
 *.webm
 *.log
+app/build/

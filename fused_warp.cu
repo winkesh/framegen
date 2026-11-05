@@ -1,7 +1,6 @@
 // fused_warp.cu: see fused_warp.h. One thread per output pixel, all 3 channels.
 #include "fused_warp.h"
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
 
 namespace {
 
@@ -57,9 +56,9 @@ __global__ void fused_warp_kernel(const float* __restrict__ img0, const float* _
 
 }  // namespace
 
-void fused_warp(const float* img0, const float* img1, const float* flow, const float* mask,
-                float* out, int H, int W, int h, int w) {
+int fused_warp(const float* img0, const float* img1, const float* flow, const float* mask,
+               float* out, int H, int W, int h, int w, void* stream) {
     const dim3 block(32, 8), grid((W + block.x - 1) / block.x, (H + block.y - 1) / block.y);
-    fused_warp_kernel<<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(img0, img1, flow, mask, out, H, W, h, w);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    fused_warp_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(img0, img1, flow, mask, out, H, W, h, w);
+    return (int)cudaGetLastError();
 }
