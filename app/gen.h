@@ -12,6 +12,7 @@ public:
     void load(int slot);               // real frame in texture `slot` (0 or 1) -> network input
     void generate(int prev, int cur);  // middle of the two loaded frames -> output texture
     float last_gpu_ms();               // GPU time of the last load(cur) + generate()
+    void thumb(int slot, float* dst);  // 120x68 planar B,G,R thumbnail of a loaded frame, for the scene cut rule (cut.h)
 
 private:
     struct Impl;

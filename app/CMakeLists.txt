@@ -26,4 +26,4 @@ target_compile_options(framegen PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CXX_OPTS}>
                                         $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xcompiler=/Zc:preprocessor>)
 target_compile_definitions(framegen PRIVATE ${DEFS})
 target_include_directories(framegen PRIVATE ${TRT_ROOT}/include)
-target_link_libraries(framegen PRIVATE d3d11 d2d1 dwrite dxgi dwmapi windowsapp CUDA::cudart_static ${TRT_ROOT}/lib/nvinfer_10.lib)
+target_link_libraries(framegen PRIVATE d3d11 d2d1 dwrite dxgi dwmapi shell32 windowsapp CUDA::cudart_static ${TRT_ROOT}/lib/nvinfer_10.lib)

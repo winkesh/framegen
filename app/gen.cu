@@ -18,6 +18,7 @@ namespace {
 
 constexpr int W = 1920, H = 1080, HP = 1088;  // the net sees the frame padded to 1088 rows (replicating the last row)
 constexpr int FW = W / 4, FH = HP / 4;        // net input + flow resolution
+constexpr int TW = FW / 4, TH = FH / 4;       // scene cut thumbnail
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -52,6 +53,18 @@ __global__ void to_quarter(cudaSurfaceObject_t src, float* __restrict__ dst) {
     dst[o] = v.x;
     dst[plane + o] = v.y;
     dst[2 * plane + o] = v.z;
+}
+
+// 1/4-res planar frame -> 4x4 average thumbnail for the scene cut rule (cut.h)
+__global__ void to_thumb(const float* __restrict__ src, float* __restrict__ dst) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= TW || y >= TH) return;
+    for (int c = 0; c < 3; ++c) {
+        float sum = 0;
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i) sum += src[c * FH * FW + (4 * y + j) * FW + 4 * x + i];
+        dst[c * TH * TW + y * TW + x] = sum / 16;
+    }
 }
 
 // bilinear sample of the low-res planar plane p at (x, y) >= 0, like fused_warp.cu's Taps
@@ -102,7 +115,7 @@ struct Gen::Impl {
     cudaGraphicsResource* res[3]{};  // real0, real1, out
     cudaArray_t array[3]{};          // the mapped array each surface object was made for
     cudaSurfaceObject_t surf[3]{};
-    float *quarter[2]{}, *flow{}, *mask{};
+    float *quarter[2]{}, *thumb[2]{}, *flow{}, *mask{};
     cudaEvent_t ev0{}, ev1{};
     nvinfer1::IRuntime* runtime{};
     nvinfer1::ICudaEngine* engine{};
@@ -151,6 +164,7 @@ Gen::Gen(const char* engine_path, ID3D11Texture2D* real0, ID3D11Texture2D* real1
     for (int i = 0; i < 3; ++i)
         CK(cudaGraphicsD3D11RegisterResource(&p->res[i], tex[i], cudaGraphicsRegisterFlagsSurfaceLoadStore));
     for (auto** b : {&p->quarter[0], &p->quarter[1]}) CK(cudaMalloc(b, 3 * FH * FW * sizeof(float)));
+    for (auto** b : {&p->thumb[0], &p->thumb[1]}) CK(cudaMalloc(b, 3 * TH * TW * sizeof(float)));
     CK(cudaMalloc(&p->flow, 4 * FH * FW * sizeof(float)));
     CK(cudaMalloc(&p->mask, FH * FW * sizeof(float)));
 
@@ -178,7 +192,8 @@ Gen::~Gen() {
         if (sf) cudaDestroySurfaceObject(sf);
     for (auto* r : p->res)
         if (r) cudaGraphicsUnregisterResource(r);
-    for (void* b : {(void*)p->quarter[0], (void*)p->quarter[1], (void*)p->flow, (void*)p->mask}) cudaFree(b);
+    for (void* b : {(void*)p->quarter[0], (void*)p->quarter[1], (void*)p->thumb[0], (void*)p->thumb[1], (void*)p->flow, (void*)p->mask})
+        cudaFree(b);
     cudaEventDestroy(p->ev0);
     cudaEventDestroy(p->ev1);
     cudaStreamDestroy(p->s);
@@ -191,6 +206,8 @@ void Gen::load(int slot) {
     to_quarter<<<grid(FW, FH, BLOCK), BLOCK, 0, p->s>>>(p->surf[slot], p->quarter[slot]);
     CK(cudaGetLastError());
     p->unmap({slot});
+    to_thumb<<<grid(TW, TH, BLOCK), BLOCK, 0, p->s>>>(p->quarter[slot], p->thumb[slot]);
+    CK(cudaGetLastError());
 }
 
 void Gen::generate(int prev, int cur) {
@@ -212,6 +229,11 @@ void Gen::generate(int prev, int cur) {
     CK(cudaGetLastError());
     p->unmap({prev, cur, 2});
     CK(cudaEventRecord(p->ev1, p->s));
+}
+
+void Gen::thumb(int slot, float* dst) {
+    CK(cudaMemcpyAsync(dst, p->thumb[slot], 3 * TH * TW * sizeof(float), cudaMemcpyDeviceToHost, p->s));
+    CK(cudaStreamSynchronize(p->s));
 }
 
 float Gen::last_gpu_ms() {
