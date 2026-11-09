@@ -68,6 +68,8 @@ def main():
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--workers", type=int, default=10)
     p.add_argument("--width", type=float, default=1.0, help="channel multiplier, must match --init")
+    p.add_argument("--act", default="prelu", choices=["prelu", "leaky"], help="must match --init")
+    p.add_argument("--depth", type=int, default=6, help="body convs per block, must match --init")
     p.add_argument("--init", default="ckpt/best.pt", help="starting weights, or none")
     p.add_argument("--out", default="ckpt_hr", help="checkpoint dir")
     p.add_argument("--games", action="store_true", help="also train on data/hr/game_train (prep_games.py)")
@@ -76,7 +78,7 @@ def main():
     a = p.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
-    net = Net(a.width).cuda()
+    net = Net(a.width, a.act, a.depth).cuda()
     opt = torch.optim.AdamW(net.parameters(), a.lr, weight_decay=1e-4)
     ep, best = 0, 0.0
     test = DataLoader(Test(a.test), 4, num_workers=6)

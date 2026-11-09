@@ -25,16 +25,17 @@ def resize(x, f):
     return x if f == 1 else F.interpolate(x, scale_factor=f, mode="bilinear", align_corners=False)
 
 
-def conv(cin, cout, stride=1):
-    return nn.Sequential(nn.Conv2d(cin, cout, 3, stride, 1), nn.PReLU(cout))
+def conv(cin, cout, stride=1, act="prelu"):
+    # act "leaky": TensorRT fuses it into the conv; a per-channel PReLU runs as its own step (19% of the engine's time)
+    return nn.Sequential(nn.Conv2d(cin, cout, 3, stride, 1), nn.PReLU(cout) if act == "prelu" else nn.LeakyReLU(0.1))
 
 
 class Block(nn.Module):
     # works at 1/4 of its input res; predicts flow t->0, t->1 (4ch) + blend-mask logit (1ch)
-    def __init__(self, cin, c):
+    def __init__(self, cin, c, act="prelu", depth=6):
         super().__init__()
-        self.down = nn.Sequential(conv(cin, c // 2, 2), conv(c // 2, c, 2))
-        self.body = nn.Sequential(*[conv(c, c) for _ in range(6)])
+        self.down = nn.Sequential(conv(cin, c // 2, 2, act), conv(c // 2, c, 2, act))
+        self.body = nn.Sequential(*[conv(c, c, 1, act) for _ in range(depth)])
         self.up = nn.ConvTranspose2d(c, 5, 4, 2, 1)
 
     def forward(self, x):
@@ -47,11 +48,11 @@ class Net(nn.Module):
     # 3 blocks, coarse (1/4 res) to fine (full res); each refines the previous flow. H, W % 16 == 0.
     scales = (4, 2, 1)
 
-    def __init__(self, width=1.0):
+    def __init__(self, width=1.0, act="prelu", depth=6):
         super().__init__()
         ch = lambda c: int(c * width) // 16 * 16
         # later blocks see i0, i1, both warped frames, current flow, current mask: 3+3+3+3+4+1
-        self.blocks = nn.ModuleList([Block(6, ch(192)), Block(17, ch(128)), Block(17, ch(96))])
+        self.blocks = nn.ModuleList([Block(6, ch(192), act, depth), Block(17, ch(128), act, depth), Block(17, ch(96), act, depth)])
 
     def forward(self, i0, i1, scale=1.0):
         # scale < 1: estimate flow on downscaled frames (cost ~ scale^2), then warp the full-res frames
@@ -85,9 +86,12 @@ class Net(nn.Module):
 
 
 def load_net(path, device="cuda"):
-    # Net with the width the checkpoint was trained at (block 0's first conv has ch(192) // 2 outputs)
+    # Net with the shape the checkpoint was trained at: width from block 0's first conv (ch(192) // 2 outputs),
+    # activation from whether PReLU weights exist, depth from the number of body convs
     sd = torch.load(path, map_location=device)
-    net = Net(sd["blocks.0.down.0.0.weight"].shape[0] * 2 / 192).to(device)
+    act = "prelu" if "blocks.0.down.0.1.weight" in sd else "leaky"
+    depth = len({k.split(".")[3] for k in sd if k.startswith("blocks.0.body.")})
+    net = Net(sd["blocks.0.down.0.0.weight"].shape[0] * 2 / 192, act, depth).to(device)
     net.load_state_dict(sd)
     return net
 
@@ -159,13 +163,15 @@ def main():
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--eval-only", action="store_true")
     p.add_argument("--width", type=float, default=1.0, help="channel multiplier")
+    p.add_argument("--act", default="prelu", choices=["prelu", "leaky"], help="leaky = fused by TensorRT, faster")
+    p.add_argument("--depth", type=int, default=6, help="body convs per block")
     p.add_argument("--ckpt", default="ckpt", help="checkpoint dir")
     a = p.parse_args()
     selfcheck()
 
     dev = "cuda"
     os.makedirs(a.ckpt, exist_ok=True)
-    net = Net(a.width).to(dev)
+    net = Net(a.width, a.act, a.depth).to(dev)
     opt = torch.optim.AdamW(net.parameters(), a.lr, weight_decay=1e-4)
     ep, best = 0, 0.0
     if os.path.exists(f"{a.ckpt}/last.pt"):

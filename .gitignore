@@ -24,3 +24,4 @@ ckpt_hr_w2*/
 *.log
 app/build/
 dist/
+!flow_fp32_w0.5_s0.25_in4.onnx

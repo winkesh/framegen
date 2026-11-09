@@ -1,22 +1,21 @@
-# eval_scales.py: score one checkpoint (any --width) at several flow scales on the held-out Medal AAA clips, with
-# aaa_eval.py's exact rules (clip filter, clean triplets, ~300 samples per clip, fp16 autocast), so the 1/4 column
-# reproduces aaa_eval's net@0.25 numbers. Used to compare smaller / lower-res models against ckpt_game.
-#   python eval_scales.py <ckpt> [--width 1.0] [--scales 0.25 0.125] [--scan aaa_scan_paths.log]
+# eval_scales.py: score one checkpoint (any width/activation/depth, read from the checkpoint) at several flow scales on
+# the held-out Medal AAA clips, with aaa_eval.py's exact rules (clip filter, clean triplets, ~300 samples per clip, fp16
+# autocast), so the 1/4 column reproduces aaa_eval's net@0.25 numbers. Used to compare smaller / faster models.
+#   python eval_scales.py <ckpt> [--scales 0.25 0.125] [--scan aaa_scan_paths.log]
 import argparse, re
 from collections import defaultdict
 import cv2, numpy as np, torch
 import torch.nn.functional as F
-from train import Net
+from train import load_net
 
 p = argparse.ArgumentParser()
 p.add_argument("ckpt")
-p.add_argument("--width", type=float, default=1.0)
+p.add_argument("--width", type=float, default=1.0, help="ignored: the shape comes from the checkpoint")
 p.add_argument("--scales", type=float, nargs="+", default=[0.25, 0.125])
 p.add_argument("--scan", default="aaa_scan_paths.log")
 a = p.parse_args()
 
-net = Net(a.width).cuda().eval()
-net.load_state_dict(torch.load(a.ckpt, map_location="cuda"))
+net = load_net(a.ckpt).eval()
 
 
 def net_interp(x, y, scale):  # pad so the flow input (H * scale) stays a multiple of 16, crop back after
@@ -63,6 +62,6 @@ for path in clips:
             scores[game][f"net@{sc}"].append(cv2.PSNR(net_interp(x, y, sc), gt))
 
 params = sum(t.numel() for t in net.parameters()) / 1e6
-print(f"{a.ckpt}  width {a.width}  {params:.2f}M params  ({len(clips)} clips)")
+print(f"{a.ckpt}  {params:.2f}M params  ({len(clips)} clips)")
 for game, r in sorted(scores.items()):
     print(f"  {game:35s} n={len(r['blend']):4d}  " + "  ".join(f"{k} {np.mean(v):.2f}" for k, v in r.items()), flush=True)
