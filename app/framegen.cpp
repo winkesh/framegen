@@ -5,7 +5,7 @@
 //                             off for good when the game closes. Logs to framegen.log next to the exe as it runs: every
 //                             event, and every 10 s a line of fps, generation, latency, GPU power and temperature.
 //   framegen "<window title substring>" [seconds=20, 0 = until the hotkey] [gen|pass|dump] [delay_ms, 0 = ASAP]
-//            [engine=flow_fp16_s0.25_in4.engine]     scripted test run, ignores which window is in front
+//            [engine=flow_fp16_w1.0_leaky_d6_s0.25_in4.engine]     scripted test run, ignores which window is in front
 //   gen:  for each new real frame B, generate the middle of (A, B), show it as soon as it is ready, and show B half a
 //         (smoothed) game frame interval later. With delay_ms D instead, every frame is shown at its own game time
 //         + D: the middle at (tA+tB)/2 + D, B at tB + D (D must cover capture + generation + half an interval;
@@ -15,10 +15,12 @@
 //         rate 2x doesn't fit on screen and presents queue up (measured 34.7 ms at 71 fps on 144 Hz), so real frames
 //         only until the game is back under it (FRAMEGEN_AUTO=0 disables).
 //   dump: like gen, and save 3 (A, middle, B) sets as raw BGRA to out/ for app_check.py.
-// It loads the engine next to the repo root, built from flow_fp32_s0.25_in4.onnx, ckpt_game, which takes 1/4-res frames
-// (the width-0.75 flow_fp16_w0.75_s0.25_in4.engine is 0.45 ms faster at -0.05 dB but felt less smooth in Minecraft, so it
-// isn't the default). One thread does all D3D/CUDA work and never blocks on the compositor: it sleeps on a
-// high-resolution timer until the next scheduled present or the next captured frame.
+// It loads the engine next to the exe (or in the repo root), built from flow_fp32_w1.0_leaky_d6_s0.25_in4.onnx
+// (ckpt_game_w1.0_leaky_d6: the ckpt_game net with LeakyReLU, which TensorRT fuses; 1/4-res frames in). Against the
+// PReLU ckpt_game it is 1.53 vs 1.82 ms for the network, 2.35 vs 2.65 ms per frame in the app, at -0.01..-0.04 dB on
+// held-out AAA clips. Cheaper ones exist (w0.75_leaky_d6 1.14 ms, w0.75_leaky_d4 1.00 ms, -0.1..-0.2 dB) but haven't
+// been checked frame by frame or played with yet. One thread does all D3D/CUDA work and never blocks on the
+// compositor: it sleeps on a high-resolution timer until the next scheduled present or the next captured frame.
 #include <windows.h>
 #include <d3d11.h>
 #include <d2d1_1.h>
@@ -105,8 +107,21 @@ static void say(const char* fmt, ...) {
 }
 
 // the tray icon: all a user sees of the app when no game is running, and how errors reach them with no console
-constexpr UINT WM_TRAY = WM_APP + 1, IDM_LOG = 1, IDM_QUIT = 2;
-constexpr int HOTKEY_TOGGLE = 1, HOTKEY_QUIT = 2, HOTKEY_TEST = 3;
+constexpr UINT WM_TRAY = WM_APP + 1, IDM_LOG = 1, IDM_QUIT = 2, IDM_MODEL = 10;  // IDM_MODEL + model index
+constexpr int HOTKEY_TOGGLE = 1, HOTKEY_QUIT = 2, HOTKEY_TEST = 3, HOTKEY_MODEL = 4;
+
+// The flow nets a player can pick (tray menu or Ctrl+Alt+N), all checked frame by frame on the clips. Times are
+// generation per frame in the app on the stress game; dB vs Quality on held-out game clips.
+struct Model { const wchar_t* name; const wchar_t* detail; const char* engine; };
+static constexpr Model MODELS[] = {
+    {L"Quality", L"full width (2.4 ms)", "flow_fp16_w1.0_leaky_d6_s0.25_in4.engine"},
+    {L"Balanced", L"3/4 width (2.0 ms, -0.06 dB)", "flow_fp16_w0.75_leaky_d6_s0.25_in4.engine"},
+    {L"Cool", L"3/4 width, shallower (1.85 ms, -0.09 dB)", "flow_fp16_w0.75_leaky_d4_s0.25_in4.engine"},
+};
+constexpr int N_MODELS = sizeof MODELS / sizeof MODELS[0];
+static int g_model;      // index into MODELS, saved in framegen.ini next to the exe
+static bool g_restart;   // a model change while on: restart the session with the new engine
+static std::string g_exe_dir;
 static NOTIFYICONDATAW g_tray{};
 static std::wstring g_status = L"Off";
 static std::string g_log_path;
@@ -136,9 +151,20 @@ static void notify(const std::wstring& text) {
 
 static void log_gpu_off();
 
+static void set_model(int i) {
+    if (i == g_model) return;
+    g_model = i;
+    WritePrivateProfileStringA("framegen", "model", std::to_string(i).c_str(), (g_exe_dir + "framegen.ini").c_str());
+    if (g_in_session) g_restart = true;
+}
+
 static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_HOTKEY:
+        if (wp == HOTKEY_MODEL) {
+            set_model((g_model + 1) % N_MODELS);
+            return 0;
+        }
         (wp == HOTKEY_QUIT ? g_quit : g_toggle) = true;
         if (wp == HOTKEY_TEST && !g_in_session) g_test = true;  // pressed while on, it just turns framegen off
         return 0;
@@ -148,6 +174,11 @@ static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, (L"Framegen: " + g_status).c_str());
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"In your game: Ctrl+Alt+F on/off, Ctrl+Alt+Q quit");
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Ctrl+Alt+P: 15-minute power test (5 phases, then a summary in the log)");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Model (Ctrl+Alt+N cycles in-game):");
+            for (int i = 0; i < N_MODELS; ++i)
+                AppendMenuW(menu, MF_STRING | (i == g_model ? MF_CHECKED : 0), IDM_MODEL + i,
+                            (std::wstring(MODELS[i].name) + L": " + MODELS[i].detail).c_str());
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, IDM_LOG, L"Open log");
             AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Quit");
@@ -164,6 +195,7 @@ static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == IDM_QUIT) g_quit = true;
+        if (LOWORD(wp) >= IDM_MODEL && LOWORD(wp) < IDM_MODEL + N_MODELS) set_model(LOWORD(wp) - IDM_MODEL);
         if (LOWORD(wp) == IDM_LOG) ShellExecuteA(nullptr, "open", g_log_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return 0;
     }
@@ -319,6 +351,7 @@ struct Opts {
     std::wstring mode;
     int64_t fixed_delay;  // D in 100 ns ticks; 0 = ASAP pacing
     std::string engine, prio;
+    std::wstring model;  // the picked model's name, for the badge ("" in scripted runs)
     double hold;
     bool tearing, standby_allowed;
 };
@@ -623,7 +656,7 @@ static bool run(HWND game, const Opts& o) {
         MsgWaitForMultipleObjects(n_waits, waits, FALSE, 5, QS_ALLINPUT);
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-        if (g_toggle || g_quit) {
+        if (g_toggle || g_quit || g_restart) {
             stop = true;
             g_toggle = false;
         }
@@ -741,9 +774,10 @@ static bool run(HWND game, const Opts& o) {
                     swprintf(b, 96, L"power test %d/%d · %d:%02d left · %.0f fps", test_i + 1, N_TEST, left / 60, left % 60,
                              badge_presents / s);
                 } else {
+                    const std::wstring on = L"framegen ON" + (o.model.empty() ? L"" : L" · " + o.model) + L" · %.0f fps (game %.0f)";
                     swprintf(b, 96, !generating ? L"framegen pass-through · %.0f fps"
                                     : standby   ? L"framegen standby · %.0f fps"
-                                                : L"framegen ON · %.0f fps (game %.0f)",
+                                                : on.c_str(),
                              badge_presents / s, badge_frames / s);
                 }
                 badge = b;
@@ -860,8 +894,6 @@ static HWND front_window(HWND self) {
     return !w || shell || w == self || w == GetConsoleWindow() ? nullptr : w;
 }
 
-static std::string g_exe_dir;
-
 // starts the log next to the exe; a long history moves to framegen.old.log so it can't grow without limit
 static void open_log() {
     g_log_path = g_exe_dir + "framegen.log";
@@ -890,11 +922,13 @@ int wmain(int argc, wchar_t** argv) try {
     o.seconds = argc > 2 ? _wtoi(argv[2]) : argc > 1 ? 20 : 0;
     o.mode = argc > 3 ? argv[3] : L"gen";
     o.fixed_delay = argc > 4 ? (int64_t)(_wtof(argv[4]) * 1e4) : 0;
-    // next to the exe in the app folder, in the repo root for a build-folder exe
-    const std::string engine_name = "flow_fp16_s0.25_in4.engine";
-    o.engine = argc > 5 ? utf8(argv[5])
-               : GetFileAttributesA((g_exe_dir + engine_name).c_str()) != INVALID_FILE_ATTRIBUTES ? g_exe_dir + engine_name
-                                                                                                  : g_exe_dir + "..\\..\\" + engine_name;
+    // engines sit next to the exe in the app folder, in the repo root for a build-folder exe
+    auto engine_path = [](const std::string& name) {
+        return GetFileAttributesA((g_exe_dir + name).c_str()) != INVALID_FILE_ATTRIBUTES ? g_exe_dir + name
+                                                                                         : g_exe_dir + "..\\..\\" + name;
+    };
+    g_model = std::clamp((int)GetPrivateProfileIntA("framegen", "model", 0, (g_exe_dir + "framegen.ini").c_str()), 0, N_MODELS - 1);
+    o.engine = argc > 5 ? utf8(argv[5]) : engine_path(MODELS[g_model].engine);
 
     // schedule our short GPU bursts ahead of the game's (WDDM process priority covers D3D and CUDA alike) and wake
     // our thread promptly when a frame arrives. Only the REALTIME GPU class jumps the game's queued work: measured on a
@@ -959,6 +993,8 @@ int wmain(int argc, wchar_t** argv) try {
     }
     if (!RegisterHotKey(app, HOTKEY_TEST, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P'))
         say("can't register Ctrl+Alt+P (another program uses it): no power test hotkey\n");
+    if (!RegisterHotKey(app, HOTKEY_MODEL, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'N'))
+        say("can't register Ctrl+Alt+N (another program uses it): pick the model from the tray menu\n");
     g_tray.cbSize = sizeof(g_tray);
     g_tray.hWnd = app;
     g_tray.uID = 1;
@@ -989,7 +1025,15 @@ int wmain(int argc, wchar_t** argv) try {
             continue;
         }
         try {  // one bad session (a protected window, a lost device) shouldn't take the app down
-            if (run(game, o)) break;
+            bool quit = false;
+            do {  // a model change while on comes back here to start again with the new engine
+                g_restart = false;
+                o.engine = engine_path(MODELS[g_model].engine);
+                o.model = MODELS[g_model].name;
+                say("model: %s\n", utf8(MODELS[g_model].name).c_str());
+                quit = run(game, o);
+            } while (g_restart && !quit && IsWindow(game));
+            if (quit) break;
         } catch (const std::exception& e) {
             say("error: %s\n", e.what());
             notify(L"Framegen couldn't turn on. See the log (tray icon, Open log).");

@@ -3,7 +3,7 @@
 # Windows (x64 Native Tools env, TORCH_EXTENSIONS_DIR outside AppData for Store Python):
 #   py -3.12 trt_verify.py [flow_fp16_s0.25.engine] [ckpt_game/best.pt] [max_triplets_per_clip] [clip glob]
 # engine flow/mask are pre-filled with NaN every frame so stale or uninitialised output can't hide.
-import glob, sys
+import glob, os, sys
 import cv2, numpy as np, tensorrt as trt, torch
 import torch.nn.functional as F
 from torch.utils.cpp_extension import load
@@ -15,7 +15,8 @@ LIMIT = int(sys.argv[3]) if len(sys.argv) > 3 else 10**9
 CLIPS = sys.argv[4] if len(sys.argv) > 4 else "clips/*.mp4"
 H, W, SCALE = 1088, 1920, 0.25
 
-fused = load("fused_warp", ["fused_warp_ext.cpp", "fused_warp.cu"], extra_cuda_cflags=["-O3", "-Xcompiler", "/Zc:preprocessor"])
+fused = load("fused_warp", ["fused_warp_ext.cpp", "fused_warp.cu"],
+             extra_cuda_cflags=["-O3"] + (["-Xcompiler", "/Zc:preprocessor"] if os.name == "nt" else []))
 net = train.load_net(CKPT).eval()  # train.FUSED stays None: the reference uses PyTorch's own warp
 
 engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(open(ENGINE, "rb").read())

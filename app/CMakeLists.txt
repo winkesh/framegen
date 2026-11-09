@@ -38,4 +38,6 @@ set_target_properties(framegen_gui PROPERTIES OUTPUT_NAME Framegen RUNTIME_OUTPU
 target_link_options(framegen_gui PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup)
 add_custom_command(TARGET framegen_gui POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${TRT_ROOT}/bin/nvinfer_10.dll ${DIST}
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/../flow_fp16_s0.25_in4.engine ${DIST})
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/../flow_fp16_w1.0_leaky_d6_s0.25_in4.engine
+            ${CMAKE_CURRENT_SOURCE_DIR}/../flow_fp16_w0.75_leaky_d6_s0.25_in4.engine
+            ${CMAKE_CURRENT_SOURCE_DIR}/../flow_fp16_w0.75_leaky_d4_s0.25_in4.engine ${DIST})
