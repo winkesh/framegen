@@ -91,18 +91,22 @@ __device__ float3 sample(cudaSurfaceObject_t s, float x, float y) {
 __device__ unsigned char to_u8(float v) { return (unsigned char)__float2int_rn(fminf(fmaxf(v, 0.f), 1.f) * 255.f); }
 
 // fused_warp.cu's math on BGRA textures: upsample flow + mask (bilinear, align_corners=False), backward-warp both real
-// frames (grid_sample bilinear, border, align_corners=True), blend by sigmoid(mask), write BGRA
+// frames (grid_sample bilinear, border, align_corners=True), blend by sigmoid(mask), write BGRA. The net's flows are for
+// t = 1/2; other times scale them linearly (f_t0 = 2t f, f_t1 = 2(1-t) f) and lean the mask toward the nearer frame,
+// multi_eval.py's "scaled" method: 3x / 4x keep +1.76 / +1.51 dB over blend (+1.99 at 2x). t = 1/2 is fused_warp exactly.
 __global__ void warp(cudaSurfaceObject_t img0, cudaSurfaceObject_t img1, const float* __restrict__ flow,
-                     const float* __restrict__ mask, cudaSurfaceObject_t out) {
+                     const float* __restrict__ mask, cudaSurfaceObject_t out, float t) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= W || y >= H) return;
     const float sx = fmaxf((x + 0.5f) * ((float)FW / W) - 0.5f, 0.f);
     const float sy = fmaxf((y + 0.5f) * ((float)FH / HP) - 0.5f, 0.f);
     const int plane = FH * FW;
-    const float kx = (float)W / FW, ky = (float)HP / FH;
+    const float kx = (float)W / FW * 2 * t, ky = (float)HP / FH * 2 * t;
+    const float kx1 = (float)W / FW * 2 * (1 - t), ky1 = (float)HP / FH * 2 * (1 - t);
     const float f0x = lo(flow, sx, sy) * kx, f0y = lo(flow + plane, sx, sy) * ky;
-    const float f1x = lo(flow + 2 * plane, sx, sy) * kx, f1y = lo(flow + 3 * plane, sx, sy) * ky;
-    const float m = 1.f / (1.f + expf(-lo(mask, sx, sy)));
+    const float f1x = lo(flow + 2 * plane, sx, sy) * kx1, f1y = lo(flow + 3 * plane, sx, sy) * ky1;
+    float m = 1.f / (1.f + expf(-lo(mask, sx, sy)));
+    if (t != 0.5f) m = (1 - t) * m / ((1 - t) * m + t * (1 - m));
     const float3 v = lerp3(sample(img1, x + f1x, y + f1y), sample(img0, x + f0x, y + f0y), m);
     surf2Dwrite(make_uchar4(to_u8(v.x), to_u8(v.y), to_u8(v.z), 255), out, x * 4, y);
 }
@@ -114,9 +118,9 @@ const dim3 BLOCK(32, 8);
 
 struct Gen::Impl {
     cudaStream_t s{};
-    cudaGraphicsResource* res[3]{};  // real0, real1, out
-    cudaArray_t array[3]{};          // the mapped array each surface object was made for
-    cudaSurfaceObject_t surf[3]{};
+    cudaGraphicsResource* res[2 + MAX_OUT]{};  // real0, real1, the generated frames
+    cudaArray_t array[2 + MAX_OUT]{};          // the mapped array each surface object was made for
+    cudaSurfaceObject_t surf[2 + MAX_OUT]{};
     float *quarter[2]{}, *thumb[2]{}, *flow{}, *mask{};
     cudaEvent_t ev0{}, ev1{};
     nvinfer1::IRuntime* runtime{};
@@ -131,7 +135,7 @@ struct Gen::Impl {
     }
 
     // map textures for this stream's work (one call, one sync with D3D); a surface object is remade only if its array moved
-    void map(std::initializer_list<int> ids) {
+    void map(const std::vector<int>& ids) {
         std::vector<cudaGraphicsResource*> r;
         for (int i : ids) r.push_back(res[i]);
         CK(cudaGraphicsMapResources((int)r.size(), r.data(), s));
@@ -148,22 +152,23 @@ struct Gen::Impl {
         }
     }
 
-    void unmap(std::initializer_list<int> ids) {
+    void unmap(const std::vector<int>& ids) {
         std::vector<cudaGraphicsResource*> r;
         for (int i : ids) r.push_back(res[i]);
         CK(cudaGraphicsUnmapResources((int)r.size(), r.data(), s));
     }
 };
 
-Gen::Gen(const char* engine_path, ID3D11Texture2D* real0, ID3D11Texture2D* real1, ID3D11Texture2D* out) : p(new Impl) {
+Gen::Gen(const char* engine_path, ID3D11Texture2D* real0, ID3D11Texture2D* real1, ID3D11Texture2D* const* out) : p(new Impl) {
     CK(cudaSetDevice(0));
     int least, greatest;
     CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     CK(cudaStreamCreateWithPriority(&p->s, cudaStreamNonBlocking, greatest));
     CK(cudaEventCreate(&p->ev0));
     CK(cudaEventCreate(&p->ev1));
-    ID3D11Texture2D* tex[3] = {real0, real1, out};
-    for (int i = 0; i < 3; ++i)
+    ID3D11Texture2D* tex[2 + MAX_OUT] = {real0, real1};
+    for (int i = 0; i < MAX_OUT; ++i) tex[2 + i] = out[i];
+    for (int i = 0; i < 2 + MAX_OUT; ++i)
         CK(cudaGraphicsD3D11RegisterResource(&p->res[i], tex[i], cudaGraphicsRegisterFlagsSurfaceLoadStore));
     for (auto** b : {&p->quarter[0], &p->quarter[1]}) CK(cudaMalloc(b, 3 * FH * FW * sizeof(float)));
     for (auto** b : {&p->thumb[0], &p->thumb[1]}) CK(cudaMalloc(b, 3 * TH * TW * sizeof(float)));
@@ -212,7 +217,7 @@ void Gen::load(int slot) {
     CK(cudaGetLastError());
 }
 
-void Gen::generate(int prev, int cur) {
+void Gen::generate(int prev, int cur, int frames) {
     if (p->graph[cur]) {
         CK(cudaGraphLaunch(p->graph[cur], p->s));
     } else {
@@ -226,10 +231,15 @@ void Gen::generate(int prev, int cur) {
         CK(cudaGraphInstantiate(&p->graph[cur], g, 0));
         CK(cudaGraphDestroy(g));
     }
-    p->map({prev, cur, 2});
-    warp<<<grid(W, H, BLOCK), BLOCK, 0, p->s>>>(p->surf[prev], p->surf[cur], p->flow, p->mask, p->surf[2]);
-    CK(cudaGetLastError());
-    p->unmap({prev, cur, 2});
+    std::vector<int> ids = {prev, cur};
+    for (int i = 0; i < frames; ++i) ids.push_back(2 + i);
+    p->map(ids);
+    for (int i = 0; i < frames; ++i) {  // frame i at t = (i+1)/(frames+1): one net run, one warp per generated frame
+        warp<<<grid(W, H, BLOCK), BLOCK, 0, p->s>>>(p->surf[prev], p->surf[cur], p->flow, p->mask, p->surf[2 + i],
+                                                    (i + 1) / (frames + 1.f));
+        CK(cudaGetLastError());
+    }
+    p->unmap(ids);
     CK(cudaEventRecord(p->ev1, p->s));
 }
 

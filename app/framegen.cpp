@@ -107,7 +107,7 @@ static void say(const char* fmt, ...) {
 }
 
 // the tray icon: all a user sees of the app when no game is running, and how errors reach them with no console
-constexpr UINT WM_TRAY = WM_APP + 1, IDM_LOG = 1, IDM_QUIT = 2, IDM_MODEL = 10;  // IDM_MODEL + model index
+constexpr UINT WM_TRAY = WM_APP + 1, IDM_LOG = 1, IDM_QUIT = 2, IDM_MODEL = 10, IDM_CAP = 20, IDM_MULT = 30;  // + index
 constexpr int HOTKEY_TOGGLE = 1, HOTKEY_QUIT = 2, HOTKEY_TEST = 3, HOTKEY_MODEL = 4;
 
 // The flow nets a player can pick (tray menu or Ctrl+Alt+N), all checked frame by frame on the clips. Times are
@@ -119,8 +119,18 @@ static constexpr Model MODELS[] = {
     {L"Cool", L"3/4 width, shallower (1.85 ms, -0.09 dB)", "flow_fp16_w0.75_leaky_d4_s0.25_in4.engine"},
 };
 constexpr int N_MODELS = sizeof MODELS / sizeof MODELS[0];
+// GPU clock cap while framegen is on, removed when it turns off (other games run uncapped). Measured in COD with
+// framegen at a 60 fps cap: 1400 MHz took the GPU from ~55 W / 87 C (2000 MHz, throttling) to 36 W / 75 C at the same
+// latency. Setting clocks needs Framegen started as administrator.
+static constexpr int CAPS[] = {0, 1400, 1600};
+constexpr int N_CAPS = sizeof CAPS / sizeof CAPS[0];
+static int g_cap;        // index into CAPS, saved in framegen.ini
 static int g_model;      // index into MODELS, saved in framegen.ini next to the exe
 static bool g_restart;   // a model change while on: restart the session with the new engine
+// shown frames per game frame (2..4), saved in framegen.ini; takes effect on the next game frame. 3x/4x warp the one
+// t = 1/2 flow to t = k/n (multi_eval.py: +1.76 / +1.51 dB over blend at 20 / 15 fps bases, vs +1.99 for 2x). The
+// real frame waits (k-1)/k of a game frame: 3x from 40 fps holds it as long as 2x from 30 fps.
+static int g_mult = 2;
 static std::string g_exe_dir;
 static NOTIFYICONDATAW g_tray{};
 static std::wstring g_status = L"Off";
@@ -158,6 +168,18 @@ static void set_model(int i) {
     if (g_in_session) g_restart = true;
 }
 
+static void apply_cap(bool on);
+
+static void set_cap(int i) {
+    if (i == g_cap) return;
+    g_cap = i;
+    WritePrivateProfileStringA("framegen", "clock_cap", std::to_string(i).c_str(), (g_exe_dir + "framegen.ini").c_str());
+    if (g_in_session) {
+        apply_cap(false);
+        apply_cap(true);
+    }
+}
+
 static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_HOTKEY:
@@ -180,6 +202,16 @@ static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 AppendMenuW(menu, MF_STRING | (i == g_model ? MF_CHECKED : 0), IDM_MODEL + i,
                             (std::wstring(MODELS[i].name) + L": " + MODELS[i].detail).c_str());
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Multiplier (game fps x this must stay under 144):");
+            for (int k = 2; k <= 4; ++k)
+                AppendMenuW(menu, MF_STRING | (k == g_mult ? MF_CHECKED : 0), IDM_MULT + k,
+                            (std::to_wstring(k) + L"x" + (k == 3 ? L"  (e.g. 40 fps cap -> 120)" : k == 4 ? L"  (e.g. 30 fps cap -> 120)" : L"")).c_str());
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"GPU clock cap while framegen is on (cooler; other games uncapped):");
+            for (int i = 0; i < N_CAPS; ++i)
+                AppendMenuW(menu, MF_STRING | (i == g_cap ? MF_CHECKED : 0), IDM_CAP + i,
+                            CAPS[i] ? (std::to_wstring(CAPS[i]) + L" MHz").c_str() : L"Off");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, IDM_LOG, L"Open log");
             AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Quit");
             POINT p;
@@ -196,6 +228,11 @@ static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == IDM_QUIT) g_quit = true;
         if (LOWORD(wp) >= IDM_MODEL && LOWORD(wp) < IDM_MODEL + N_MODELS) set_model(LOWORD(wp) - IDM_MODEL);
+        if (LOWORD(wp) >= IDM_CAP && LOWORD(wp) < IDM_CAP + N_CAPS) set_cap(LOWORD(wp) - IDM_CAP);
+        if (LOWORD(wp) >= IDM_MULT + 2 && LOWORD(wp) <= IDM_MULT + 4) {
+            g_mult = LOWORD(wp) - IDM_MULT;
+            WritePrivateProfileStringA("framegen", "multiplier", std::to_string(g_mult).c_str(), (g_exe_dir + "framegen.ini").c_str());
+        }
         if (LOWORD(wp) == IDM_LOG) ShellExecuteA(nullptr, "open", g_log_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return 0;
     }
@@ -217,10 +254,19 @@ struct GpuMonitor {
     int64_t last_mj = -1, last_t = 0;  // energy at the previous take()
     std::atomic<bool> stop{false};
     std::thread thread;
+    void* gpu = nullptr;  // the NVML device, for the clock cap
+    int (*lock_clocks)(void*, unsigned, unsigned) = nullptr;
+    int (*reset_clocks)(void*) = nullptr;
+
+    // NVML status: 0 ok, 4 no permission (not administrator), -1 not available
+    int cap_clock(unsigned max_mhz) { return gpu && lock_clocks ? lock_clocks(gpu, 300, max_mhz) : -1; }
+    int uncap_clock() { return gpu && reset_clocks ? reset_clocks(gpu) : -1; }
 
     GpuMonitor() {
         HMODULE dll = LoadLibraryW(L"nvml.dll");
         if (!dll) return;
+        lock_clocks = (decltype(lock_clocks))GetProcAddress(dll, "nvmlDeviceSetGpuLockedClocks");
+        reset_clocks = (decltype(reset_clocks))GetProcAddress(dll, "nvmlDeviceResetGpuLockedClocks");
         using Init = int (*)();
         using GetHandle = int (*)(unsigned, void**);
         using GetU = int (*)(void*, unsigned*);
@@ -239,6 +285,7 @@ struct GpuMonitor {
         if (!reasons) reasons = (GetU64)GetProcAddress(dll, "nvmlDeviceGetCurrentClocksThrottleReasons");
         void* dev = nullptr;
         if (!init || !handle || !power || !temperature || !rates || init() != 0 || handle(0, &dev) != 0) return;
+        gpu = dev;
         thread = std::thread([=, this] {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             while (!stop) {
@@ -294,6 +341,27 @@ struct GpuMonitor {
         return b;
     }
 };
+
+// on: cap the clock at the chosen limit (if any). off: remove a cap we set, including one left by a crash (the ini
+// remembers that a cap is active, since a clock lock outlives the process until reboot)
+static void apply_cap(bool on) {
+    if (!g_gpu) return;
+    const std::string ini = g_exe_dir + "framegen.ini";
+    if (on && CAPS[g_cap]) {
+        if (const int st = g_gpu->cap_clock(CAPS[g_cap]); st == 0) {
+            say("GPU clock capped at %d MHz while on\n", CAPS[g_cap]);
+            WritePrivateProfileStringA("framegen", "cap_active", "1", ini.c_str());
+        } else {
+            say("couldn't cap the GPU clock (NVML error %d)%s\n", st, st == 4 ? ": Framegen isn't running as administrator" : "");
+            notify(st == 4 ? L"The GPU clock cap needs Framegen started as administrator. Framegen is on, just uncapped."
+                           : L"Couldn't cap the GPU clock. Framegen is on, just uncapped.");
+        }
+    } else if (!on && GetPrivateProfileIntA("framegen", "cap_active", 0, ini.c_str())) {
+        const int st = g_gpu->uncap_clock();
+        say(st == 0 ? "GPU clock cap removed\n" : "couldn't remove the GPU clock cap (NVML error %d); a reboot clears it\n", st);
+        if (st == 0) WritePrivateProfileStringA("framegen", "cap_active", "0", ini.c_str());
+    }
+}
 
 static void log_gpu_off() {
     wchar_t title[256] = L"";
@@ -404,11 +472,12 @@ static bool run(HWND game, const Opts& o) {
     DwmGetWindowAttribute(game, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r));
 
     // our copies of the last two real frames + the generated frame, shared with CUDA
-    winrt::com_ptr<ID3D11Texture2D> real[2], mid, staging;
+    winrt::com_ptr<ID3D11Texture2D> real[2], mids[Gen::MAX_OUT], staging;
     for (auto& t : real) t = make_texture(dev.get(), size.Width, size.Height, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
-    mid = make_texture(dev.get(), size.Width, size.Height, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+    for (auto& t : mids) t = make_texture(dev.get(), size.Width, size.Height, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+    ID3D11Texture2D* const mid_ptrs[Gen::MAX_OUT] = {mids[0].get(), mids[1].get(), mids[2].get()};
     std::unique_ptr<Gen> gen;
-    if (generating) gen = std::make_unique<Gen>(engine.c_str(), real[0].get(), real[1].get(), mid.get());
+    if (generating) gen = std::make_unique<Gen>(engine.c_str(), real[0].get(), real[1].get(), mid_ptrs);
     if (mode == L"dump") {
         staging = make_texture(dev.get(), size.Width, size.Height, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ);
         CreateDirectoryW(L"out", nullptr);
@@ -497,7 +566,8 @@ static bool run(HWND game, const Opts& o) {
     std::unordered_map<UINT, Shown> presents;      // present id -> what it was and when
     std::unordered_map<UINT, int64_t> displayed;   // present id -> vblank it went on screen
     struct Pending { ID3D11Texture2D* tex; int64_t at, content_t; bool generated, active; };
-    Pending queue[2]{};                            // [0] the generated middle, [1] the real frame after it
+    constexpr int REAL = Gen::MAX_OUT;
+    Pending queue[REAL + 1]{};                     // the generated frames in order, then [REAL] the real frame after them
     std::vector<int64_t> frame_t, arrive, delivered, picked_up, gen_us, gaps;
     int64_t interval = 0, last_ft = 0;  // smoothed game frame interval, game time of the previous frame
     int skipped = 0, stats_fail = 0, cur = 0, dumped = 0, n_cuts = 0, n_late = 0;
@@ -774,7 +844,8 @@ static bool run(HWND game, const Opts& o) {
                     swprintf(b, 96, L"power test %d/%d · %d:%02d left · %.0f fps", test_i + 1, N_TEST, left / 60, left % 60,
                              badge_presents / s);
                 } else {
-                    const std::wstring on = L"framegen ON" + (o.model.empty() ? L"" : L" · " + o.model) + L" · %.0f fps (game %.0f)";
+                    const std::wstring on = L"framegen ON" + (o.model.empty() ? L"" : L" · " + o.model) + L" · " +
+                                            std::to_wstring(g_mult) + L"x · %.0f fps (game %.0f)";
                     swprintf(b, 96, !generating ? L"framegen pass-through · %.0f fps"
                                     : standby   ? L"framegen standby · %.0f fps"
                                                 : on.c_str(),
@@ -786,20 +857,21 @@ static bool run(HWND game, const Opts& o) {
             badge_presents = badge_frames = 0;
         }
         if (t0 - rate_t >= 20'000'000) {  // standby decision over 2 s
-            const double fps = rate_frames * 1e7 / (t0 - rate_t), half = dm.dmDisplayFrequency / 2.0;
+            const int k = g_mult;
+            const double fps = rate_frames * 1e7 / (t0 - rate_t), fits = dm.dmDisplayFrequency / (double)k;
             // Going in: real frames waiting far longer than pacing + generation explain means presents are queueing for
             // the display (the capture rate can't tell: our own blocked loop throttles it, 57 fps seen of a 76 fps game).
-            // Coming out: with real frames only the capture rate is the game's, and 2x fits again under half the display rate.
+            // Coming out: with real frames only the capture rate is the game's, and k x fits again under the display rate.
             double excess = 0;
             if (!standby && recent_lat.size() >= 10 && !gen_us.empty()) {
                 std::nth_element(recent_lat.begin(), recent_lat.begin() + recent_lat.size() / 2, recent_lat.end());
-                excess = (double)recent_lat[recent_lat.size() / 2] - interval * hold - gen_us.back() * 10.0;
+                excess = (double)recent_lat[recent_lat.size() / 2] - interval * hold * 2 * (k - 1) / k - gen_us.back() * 10.0;
             }
-            if (generating && o.standby_allowed && !fixed_delay && !testing && (standby ? fps < 0.96 * half : excess > 1.5 * refresh)) {
+            if (generating && o.standby_allowed && !fixed_delay && !testing && (standby ? fps < 0.96 * fits : excess > 1.5 * refresh)) {
                 standby = !standby;
                 have_prev = false;
                 say("  game at %.0f fps: standby %s\n", fps, standby ? "on (real frames only)" : "off (generating)");
-                tray_set(standby ? L"Standby (game too fast for 2x)" : L"On in " + std::wstring(title), !standby);
+                tray_set(standby ? L"Standby (game too fast for " + std::to_wstring(k) + L"x)" : L"On in " + std::wstring(title), !standby);
             }
             recent_lat.clear();
             rate_t = t0;
@@ -818,6 +890,9 @@ static bool run(HWND game, const Opts& o) {
             if (const int64_t gap = ft - prev_t; gap > 0 && gap < 1'000'000)  // ignore hitches over 100 ms
                 interval = interval ? (interval * 9 + gap) / 10 : gap;
         const bool do_gen = generating && !standby && phase == GEN;
+        const int k = phase == DUP ? 2 : g_mult;  // shown frames per game frame
+        // generated frames go out every `step`: the first at once, the real frame one step after the last
+        const int64_t step = (int64_t)(interval * hold * 2 / k);
         bool mid_shown = false;
         if (generating && phase == DUP && have_prev && interval) {  // power test: the presents of 2x, without the network
             queue[0] = {real[cur].get(), now_100ns(), prev_t + (ft - prev_t) / 2, true, true};
@@ -827,7 +902,7 @@ static bool run(HWND game, const Opts& o) {
         if (do_gen) {
             gen->load(cur);
             if (have_prev) {
-                gen->generate(1 - cur, cur);
+                gen->generate(1 - cur, cur, k - 1);
                 gen_us.push_back((int64_t)(gen->last_gpu_ms() * 1000));
                 hb_gen.push_back(gen_us.back());
             }
@@ -842,23 +917,29 @@ static bool run(HWND game, const Opts& o) {
                 if (mode == L"dump" && dumped < 3 && t0 - start > 30'000'000) {
                     const std::string p = "out/dump" + std::to_string(dumped++);
                     save_raw(ctx.get(), staging.get(), real[1 - cur].get(), p + "_a.bgra");
-                    save_raw(ctx.get(), staging.get(), mid.get(), p + "_mid.bgra");
+                    for (int j = 0; j < k - 1; ++j)  // generated frame j+1 of k: t = (j+1)/k
+                        save_raw(ctx.get(), staging.get(), mids[j].get(),
+                                 k == 2 ? p + "_mid.bgra" : p + "_t" + std::to_string(j + 1) + "of" + std::to_string(k) + ".bgra");
                     save_raw(ctx.get(), staging.get(), real[cur].get(), p + "_b.bgra");
                 }
                 if (!cut && !late) {
-                    const int64_t mid_t = prev_t + (ft - prev_t) / 2;
-                    queue[0] = {mid.get(), fixed_delay ? mid_t + fixed_delay : now_100ns(), mid_t, true, true};
-                    if (!fixed_delay) present(queue[0]);  // the middle goes out as soon as it is ready
-                    gaps.push_back((int64_t)(interval * hold));
+                    const int64_t at = now_100ns();
+                    for (int j = 0; j < k - 1; ++j) {
+                        const int64_t content_t = prev_t + (ft - prev_t) * (j + 1) / k;
+                        queue[j] = {mids[j].get(), fixed_delay ? content_t + fixed_delay : at + j * step, content_t, true, true};
+                    }
+                    if (!fixed_delay) present(queue[0]);  // the first generated frame goes out as soon as it is ready
+                    gaps.push_back(step);
                     mid_shown = true;
                 }
             }
         }
-        // real frame: fixed D after its game time, or `hold` (default half) a smoothed game frame interval after its
-        // middle; at once if it has no middle in front of it
-        const int64_t real_at = !mid_shown ? 0 : fixed_delay ? ft + fixed_delay : interval ? now_100ns() + (int64_t)(interval * hold) : 0;
-        queue[1] = {real[cur].get(), real_at, ft, false, true};
-        if (!real_at) present(queue[1]);
+        // real frame: fixed D after its game time, or one step after the last generated frame; at once if it has no
+        // generated frame in front of it
+        const int kk = phase == DUP ? 2 : k;
+        const int64_t real_at = !mid_shown ? 0 : fixed_delay ? ft + fixed_delay : interval ? now_100ns() + (kk - 1) * step : 0;
+        queue[REAL] = {real[cur].get(), real_at, ft, false, true};
+        if (!real_at) present(queue[REAL]);
         have_prev = true;
         cur = 1 - cur;
     }
@@ -928,6 +1009,8 @@ int wmain(int argc, wchar_t** argv) try {
                                                                                          : g_exe_dir + "..\\..\\" + name;
     };
     g_model = std::clamp((int)GetPrivateProfileIntA("framegen", "model", 0, (g_exe_dir + "framegen.ini").c_str()), 0, N_MODELS - 1);
+    g_cap = std::clamp((int)GetPrivateProfileIntA("framegen", "clock_cap", 1, (g_exe_dir + "framegen.ini").c_str()), 0, N_CAPS - 1);
+    g_mult = std::clamp((int)GetPrivateProfileIntA("framegen", "multiplier", 2, (g_exe_dir + "framegen.ini").c_str()), 2, 4);
     o.engine = argc > 5 ? utf8(argv[5]) : engine_path(MODELS[g_model].engine);
 
     // schedule our short GPU bursts ahead of the game's (WDDM process priority covers D3D and CUDA alike) and wake
@@ -960,6 +1043,7 @@ int wmain(int argc, wchar_t** argv) try {
 
     if (argc > 1) {  // scripted test run: console output only, no tray or log
         g_test = getenv("FRAMEGEN_TEST_SECONDS") != nullptr;  // the power test, with phases of that length
+        if (const char* m = getenv("FRAMEGEN_MULT")) g_mult = std::clamp(atoi(m), 2, 4);
         GpuMonitor gpu;
         g_gpu = &gpu;
         HWND game = find_window(argv[1]);
@@ -1005,6 +1089,7 @@ int wmain(int argc, wchar_t** argv) try {
     Shell_NotifyIconW(NIM_ADD, &g_tray);
     GpuMonitor gpu;
     g_gpu = &gpu;
+    apply_cap(false);  // a cap left behind by a crash
     SetTimer(app, 1, 10'000, nullptr);
 
     say("ready. In your game: Ctrl+Alt+F = on/off, Ctrl+Alt+Q = quit.\n");
@@ -1024,8 +1109,9 @@ int wmain(int argc, wchar_t** argv) try {
             notify(L"Click into your game first, then press Ctrl+Alt+F.");
             continue;
         }
+        bool quit = false;
+        apply_cap(true);
         try {  // one bad session (a protected window, a lost device) shouldn't take the app down
-            bool quit = false;
             do {  // a model change while on comes back here to start again with the new engine
                 g_restart = false;
                 o.engine = engine_path(MODELS[g_model].engine);
@@ -1033,7 +1119,6 @@ int wmain(int argc, wchar_t** argv) try {
                 say("model: %s\n", utf8(MODELS[g_model].name).c_str());
                 quit = run(game, o);
             } while (g_restart && !quit && IsWindow(game));
-            if (quit) break;
         } catch (const std::exception& e) {
             say("error: %s\n", e.what());
             notify(L"Framegen couldn't turn on. See the log (tray icon, Open log).");
@@ -1045,7 +1130,9 @@ int wmain(int argc, wchar_t** argv) try {
             tray_set(L"Off", false);
             g_in_session = false;
         }
+        apply_cap(false);
         say("off\n");
+        if (quit) break;
     }
     say("quit\n");
     Shell_NotifyIconW(NIM_DELETE, &g_tray);
