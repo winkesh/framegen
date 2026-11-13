@@ -2,7 +2,8 @@
 // "framegen stress" on the NVIDIA GPU draws a scrolling, detailed pattern with a moving disc (real motion and occlusion
 // for the interpolator) and burns `cost` iterations of shader math per pixel, so the GPU load is adjustable and
 // repeatable. fps_cap 0 = uncapped (GPU at 100%, the worst case for framegen).
-//   stress [cost=4200] [fps_cap=0] [seconds=30] [draws=50]   prints its fps every second (cost 4200 ~ 69 fps uncapped
+//   stress [cost=4200] [fps_cap=0] [seconds=30] [draws=50] [fps_cap2]   prints its fps every second; fps_cap2 takes over halfway,
+//   like a cutscene running at another frame rate (cost 4200 ~ 69 fps uncapped
 //   on the 3050). The cost is split over `draws` full-screen draws: one giant draw lets the GPU switch to other work
 //   (framegen) only every ~14 ms, which real games, made of many smaller draws, don't do.
 #include <windows.h>
@@ -45,6 +46,7 @@ int main(int argc, char** argv) try {
     const float cost = argc > 1 ? (float)atof(argv[1]) : 4200.f;
     const double cap = argc > 2 ? atof(argv[2]) : 0, seconds = argc > 3 ? atof(argv[3]) : 30;
     const int draws = argc > 4 ? atoi(argv[4]) : 50;
+    const double cap2 = argc > 5 ? atof(argv[5]) : cap;
 
     winrt::com_ptr<IDXGIFactory6> factory;
     winrt::check_hresult(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.put())));
@@ -106,8 +108,8 @@ int main(int argc, char** argv) try {
             sec_t = now_s();
             sec_frames = 0;
         }
-        if (cap > 0) {  // like an in-game fps limiter: sleep until this frame's slot
-            next += 1 / cap;
+        if (const double c = now_s() - start < seconds / 2 ? cap : cap2; c > 0) {  // like an in-game fps limiter: sleep until this frame's slot
+            next += 1 / c;
             if (const double wait = next - now_s(); wait > 0) {
                 LARGE_INTEGER due;
                 due.QuadPart = -(LONGLONG)(wait * 1e7);

@@ -116,7 +116,9 @@ struct Model { const wchar_t* name; const wchar_t* detail; const char* engine; }
 static constexpr Model MODELS[] = {
     {L"Quality", L"full width (2.4 ms)", "flow_fp16_w1.0_leaky_d6_s0.25_in4.engine"},
     {L"Balanced", L"3/4 width (2.0 ms, -0.06 dB)", "flow_fp16_w0.75_leaky_d6_s0.25_in4.engine"},
-    {L"Cool", L"3/4 width, shallower (1.85 ms, -0.09 dB)", "flow_fp16_w0.75_leaky_d4_s0.25_in4.engine"},
+    // Cool is also trained not to ghost at scene cuts (finetune.py --cuts --same, ckpt_cut_w0.75_leaky_d4_same):
+    // cuts vs a clean frame 20.2 -> 25.3 dB within a game, 16.2 -> 40.0 dB across games, -0.01..-0.04 dB on held-out AAA
+    {L"Cool", L"3/4 width, shallower, clean cuts (1.85 ms, -0.1 dB)", "flow_fp16_cut_w0.75_leaky_d4_s0.25_in4.engine"},
 };
 constexpr int N_MODELS = sizeof MODELS / sizeof MODELS[0];
 // GPU clock cap while framegen is on, removed when it turns off (other games run uncapped). Measured in COD with
@@ -572,6 +574,7 @@ static bool run(HWND game, const Opts& o) {
     int64_t interval = 0, last_ft = 0;  // smoothed game frame interval, game time of the previous frame
     int skipped = 0, stats_fail = 0, cur = 0, dumped = 0, n_cuts = 0, n_late = 0;
     bool have_prev = false, standby = false;
+    int k_eff = g_mult, mult_was = g_mult;  // the multiplier in use: the chosen one, or less while it won't fit
     CutDetector cuts;
     std::vector<float> thumbs[2];
     for (auto& t : thumbs) t.resize(3 * CutDetector::N);
@@ -845,7 +848,7 @@ static bool run(HWND game, const Opts& o) {
                              badge_presents / s);
                 } else {
                     const std::wstring on = L"framegen ON" + (o.model.empty() ? L"" : L" · " + o.model) + L" · " +
-                                            std::to_wstring(g_mult) + L"x · %.0f fps (game %.0f)";
+                                            std::to_wstring(k_eff) + L"x · %.0f fps (game %.0f)";
                     swprintf(b, 96, !generating ? L"framegen pass-through · %.0f fps"
                                     : standby   ? L"framegen standby · %.0f fps"
                                                 : on.c_str(),
@@ -856,22 +859,38 @@ static bool run(HWND game, const Opts& o) {
             badge_t = t0;
             badge_presents = badge_frames = 0;
         }
-        if (t0 - rate_t >= 20'000'000) {  // standby decision over 2 s
-            const int k = g_mult;
-            const double fps = rate_frames * 1e7 / (t0 - rate_t), fits = dm.dmDisplayFrequency / (double)k;
-            // Going in: real frames waiting far longer than pacing + generation explain means presents are queueing for
-            // the display (the capture rate can't tell: our own blocked loop throttles it, 57 fps seen of a 76 fps game).
-            // Coming out: with real frames only the capture rate is the game's, and k x fits again under the display rate.
+        if (t0 - rate_t >= 20'000'000) {  // multiplier / standby decision over 2 s
+            const double fps = rate_frames * 1e7 / (t0 - rate_t), hz = dm.dmDisplayFrequency;
+            // Too much for the screen shows two ways: real frames waiting far longer than pacing + generation explain
+            // (presents queueing; the capture rate can't tell, our own blocked loop throttles it: 57 fps seen of a 76 fps
+            // game), or the capture rate itself times k over the refresh rate. Then step the multiplier down (cutscenes
+            // at 60 fps: 3x -> 2x, still 120 shown) and only below 2x go to standby. Step back up, toward the chosen
+            // multiplier, when the next one up fits with 10% to spare: 3x leaves at 49 fps, returns under 43.
             double excess = 0;
             if (!standby && recent_lat.size() >= 10 && !gen_us.empty()) {
                 std::nth_element(recent_lat.begin(), recent_lat.begin() + recent_lat.size() / 2, recent_lat.end());
-                excess = (double)recent_lat[recent_lat.size() / 2] - interval * hold * 2 * (k - 1) / k - gen_us.back() * 10.0;
+                excess = (double)recent_lat[recent_lat.size() / 2] - interval * hold * 2 * (k_eff - 1) / k_eff - gen_us.back() * 10.0;
             }
-            if (generating && o.standby_allowed && !fixed_delay && !testing && (standby ? fps < 0.96 * fits : excess > 1.5 * refresh)) {
-                standby = !standby;
-                have_prev = false;
-                say("  game at %.0f fps: standby %s\n", fps, standby ? "on (real frames only)" : "off (generating)");
-                tray_set(standby ? L"Standby (game too fast for " + std::to_wstring(k) + L"x)" : L"On in " + std::wstring(title), !standby);
+            if (generating && o.standby_allowed && !fixed_delay && !testing) {
+                const int k_was = k_eff;
+                const bool was_standby = standby;
+                if (standby) {
+                    if (fps * 2 < 0.96 * hz) {
+                        standby = false;
+                        k_eff = std::clamp((int)(0.96 * hz / fps), 2, g_mult);
+                    }
+                } else if (excess > 1.5 * refresh || fps * k_eff > 1.02 * hz) {
+                    if (k_eff > 2) --k_eff;
+                    else standby = true;
+                } else if (k_eff < g_mult && fps * (k_eff + 1) < 0.9 * hz) {
+                    ++k_eff;
+                }
+                if (standby != was_standby || k_eff != k_was) {
+                    have_prev = false;
+                    if (standby) say("  game at %.0f fps: standby on (even 2x won't fit)\n", fps);
+                    else say("  game at %.0f fps: %dx (chosen %dx)\n", fps, k_eff, g_mult);
+                    tray_set(standby ? L"Standby (game too fast for 2x)" : L"On in " + std::wstring(title) + L", " + std::to_wstring(k_eff) + L"x", !standby);
+                }
             }
             recent_lat.clear();
             rate_t = t0;
@@ -890,7 +909,11 @@ static bool run(HWND game, const Opts& o) {
             if (const int64_t gap = ft - prev_t; gap > 0 && gap < 1'000'000)  // ignore hitches over 100 ms
                 interval = interval ? (interval * 9 + gap) / 10 : gap;
         const bool do_gen = generating && !standby && phase == GEN;
-        const int k = phase == DUP ? 2 : g_mult;  // shown frames per game frame
+        if (g_mult != mult_was) {  // changed in the tray: start from the new choice, the 2 s check steps down if needed
+            k_eff = mult_was = g_mult;
+            have_prev = false;
+        }
+        const int k = phase == DUP ? 2 : k_eff;  // shown frames per game frame
         // generated frames go out every `step`: the first at once, the real frame one step after the last
         const int64_t step = (int64_t)(interval * hold * 2 / k);
         bool mid_shown = false;

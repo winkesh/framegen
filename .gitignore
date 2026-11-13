@@ -28,3 +28,4 @@ dist/
 !flow_fp32_w1.0_leaky_d6_s0.25_in4.onnx
 !flow_fp32_w0.75_leaky_d6_s0.25_in4.onnx
 !flow_fp32_w0.75_leaky_d4_s0.25_in4.onnx
+!flow_fp32_cut_w0.75_leaky_d4_s0.25_in4.onnx
