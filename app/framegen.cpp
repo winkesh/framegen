@@ -575,6 +575,10 @@ static bool run(HWND game, const Opts& o) {
     int skipped = 0, stats_fail = 0, cur = 0, dumped = 0, n_cuts = 0, n_late = 0;
     bool have_prev = false, standby = false;
     int k_eff = g_mult, mult_was = g_mult;  // the multiplier in use: the chosen one, or less while it won't fit
+    // a step down for latency within 10 s of a step up is flapping (latency hovering at the threshold flipped 3x <-> 4x
+    // every 2 s in COD): then no step up for up_hold, 10 s doubling each time, back to 10 s after a calm minute. A
+    // one-off step down (a game hitch) still steps back up 2 s later.
+    int64_t up_after = 0, up_hold = 100'000'000, last_down_t = 0, last_up_t = 0;
     CutDetector cuts;
     std::vector<float> thumbs[2];
     for (auto& t : thumbs) t.resize(3 * CutDetector::N);
@@ -641,6 +645,13 @@ static bool run(HWND game, const Opts& o) {
                 ++spacing[std::min(k, 4L) - 1];
                 ++n_spacing;
             }
+        // the longest wait between two of our presents (every present, unlike the sampled screen times above): a
+        // stall of ours, or the game sending nothing
+        std::vector<std::pair<UINT, int64_t>> sent;
+        for (const auto& [id, s] : presents) sent.emplace_back(id, s.present_t);
+        std::sort(sent.begin(), sent.end());
+        int64_t longest_shown = 0;
+        for (size_t i = 1; i < sent.size(); ++i) longest_shown = std::max(longest_shown, sent[i].second - sent[i - 1].second);
 
         const double game_fps = frame_t.size() > 1 ? (frame_t.size() - 1) * 1e7 / (frame_t.back() - frame_t.front()) : 0;
         int64_t longest_gap = 0;
@@ -649,9 +660,9 @@ static bool run(HWND game, const Opts& o) {
                frame_t.size(), game_fps, longest_gap / 1e4, skipped, stats_fail, n_cuts, n_late, standby ? "on" : "off");
         say("  on screen: %d real + %d generated = %.1f fps shown\n", shown_real, shown_gen, (shown_real + shown_gen) / elapsed);
         if (n_spacing)
-            say("  spacing on screen: 1 refresh %.0f%%, 2 refreshes %.0f%%, 3 refreshes %.0f%%, 4+ %.0f%%\n",
+            say("  spacing on screen: 1 refresh %.0f%%, 2 refreshes %.0f%%, 3 refreshes %.0f%%, 4+ %.0f%% (%d), longest between presents %.0f ms\n",
                    100.0 * spacing[0] / n_spacing, 100.0 * spacing[1] / n_spacing, 100.0 * spacing[2] / n_spacing,
-                   100.0 * spacing[3] / n_spacing);
+                   100.0 * spacing[3] / n_spacing, spacing[3], longest_shown / 1e4);
         report("game frame -> our loop", arrive);
         report("  game frame -> delivered", delivered);
         report("  delivered -> picked up", picked_up);
@@ -866,6 +877,10 @@ static bool run(HWND game, const Opts& o) {
             // game), or the capture rate itself times k over the refresh rate. Then step the multiplier down (cutscenes
             // at 60 fps: 3x -> 2x, still 120 shown) and only below 2x go to standby. Step back up, toward the chosen
             // multiplier, when the next one up fits with 10% to spare: 3x leaves at 49 fps, returns under 43.
+            // The latency limit is 2.5 refreshes: frames wait for the next refresh, so latency moves in whole refreshes
+            // (30 fps at 4x: 27.8 / 34.7 / 41.7 ms) and 1.5 flipped a steady 30 fps game 3x <-> 4x 18 times in 44 s.
+            // Queueing presents measured ~25 ms over (71 fps at 2x on 144 Hz), still well past 17.4 ms.
+            const double too_late = 2.5 * refresh;
             double excess = 0;
             if (!standby && recent_lat.size() >= 10 && !gen_us.empty()) {
                 std::nth_element(recent_lat.begin(), recent_lat.begin() + recent_lat.size() / 2, recent_lat.end());
@@ -874,16 +889,24 @@ static bool run(HWND game, const Opts& o) {
             if (generating && o.standby_allowed && !fixed_delay && !testing) {
                 const int k_was = k_eff;
                 const bool was_standby = standby;
+                if (t0 - last_down_t > 600'000'000) up_hold = 100'000'000;
                 if (standby) {
-                    if (fps * 2 < 0.96 * hz) {
+                    if (fps * 2 < 0.96 * hz && t0 >= up_after) {
                         standby = false;
                         k_eff = std::clamp((int)(0.96 * hz / fps), 2, g_mult);
+                        last_up_t = t0;
                     }
-                } else if (excess > 1.5 * refresh || fps * k_eff > 1.02 * hz) {
+                } else if (excess > too_late || fps * k_eff > 1.02 * hz) {
                     if (k_eff > 2) --k_eff;
                     else standby = true;
-                } else if (k_eff < g_mult && fps * (k_eff + 1) < 0.9 * hz) {
+                    if (excess > too_late && t0 - last_up_t < 100'000'000) {
+                        up_after = t0 + up_hold;
+                        up_hold = std::min(up_hold * 2, 1'200'000'000LL);
+                        last_down_t = t0;
+                    }
+                } else if (k_eff < g_mult && fps * (k_eff + 1) < 0.9 * hz && t0 >= up_after) {
                     ++k_eff;
+                    last_up_t = t0;
                 }
                 if (standby != was_standby || k_eff != k_was) {
                     have_prev = false;
