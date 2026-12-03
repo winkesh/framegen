@@ -17,6 +17,7 @@ public:
     void generate(int prev, int cur, int frames = 1);
     float last_gpu_ms();               // GPU time of the last load(cur) + generate()
     void thumb(int slot, float* dst);  // 120x68 planar B,G,R thumbnail of a loaded frame, for the scene cut rule (cut.h)
+    void still_mask(unsigned char* dst);  // 1920x1080 bytes: 1 where the last generate() kept a still pixel unwarped
 
 private:
     struct Impl;

@@ -19,6 +19,11 @@ namespace {
 constexpr int W = 1920, H = 1080, HP = 1088;  // the net sees the frame padded to 1088 rows (replicating the last row)
 constexpr int FW = W / 4, FH = HP / 4;        // net input + flow resolution
 constexpr int TW = FW / 4, TH = FH / 4;       // scene cut thumbnail
+// still pixels (the HUD, a cockpit): a pixel within STILL_TOL (every channel, out of 255) between consecutive real frames
+// for STILL_N real frames in a row (~1 s) is shown as the plain blend of the two real frames, never warped. hud_eval.py on
+// every clean triplet of the clips: still regions 29.6 -> 44.5 dB (MW3), 36.5 -> 47.6 (Cyberpunk), 50.3 -> 52.8 (Forza);
+// whole frame +0.087 / +0.022 / -0.005 dB
+constexpr int STILL_TOL = 8, STILL_N = 30;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -94,10 +99,23 @@ __device__ unsigned char to_u8(float v) { return (unsigned char)__float2int_rn(f
 // frames (grid_sample bilinear, border, align_corners=True), blend by sigmoid(mask), write BGRA. The net's flows are for
 // t = 1/2; other times scale them linearly (f_t0 = 2t f, f_t1 = 2(1-t) f) and lean the mask toward the nearer frame,
 // multi_eval.py's "scaled" method: 3x / 4x keep +1.76 / +1.51 dB over blend (+1.99 at 2x). t = 1/2 is fused_warp exactly.
+// still_run: per pixel, how many real frames in a row it has stayed still; the first warp of a pair (update) advances it.
 __global__ void warp(cudaSurfaceObject_t img0, cudaSurfaceObject_t img1, const float* __restrict__ flow,
-                     const float* __restrict__ mask, cudaSurfaceObject_t out, float t) {
+                     const float* __restrict__ mask, cudaSurfaceObject_t out, float t, unsigned char* __restrict__ still_run,
+                     bool update) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= W || y >= H) return;
+    unsigned char& run = still_run[y * W + x];
+    const uchar4 a = surf2Dread<uchar4>(img0, x * 4, y), b = surf2Dread<uchar4>(img1, x * 4, y);
+    if (update) {
+        const int d = max(abs(a.x - b.x), max(abs(a.y - b.y), abs(a.z - b.z)));
+        run = d <= STILL_TOL ? (unsigned char)min(run + 1, 255) : 0;
+    }
+    if (run >= STILL_N) {
+        const float3 v = lerp3(make_float3(a.x / 255.f, a.y / 255.f, a.z / 255.f), make_float3(b.x / 255.f, b.y / 255.f, b.z / 255.f), t);
+        surf2Dwrite(make_uchar4(to_u8(v.x), to_u8(v.y), to_u8(v.z), 255), out, x * 4, y);
+        return;
+    }
     const float sx = fmaxf((x + 0.5f) * ((float)FW / W) - 0.5f, 0.f);
     const float sy = fmaxf((y + 0.5f) * ((float)FH / HP) - 0.5f, 0.f);
     const int plane = FH * FW;
@@ -122,6 +140,7 @@ struct Gen::Impl {
     cudaArray_t array[2 + MAX_OUT]{};          // the mapped array each surface object was made for
     cudaSurfaceObject_t surf[2 + MAX_OUT]{};
     float *quarter[2]{}, *thumb[2]{}, *flow{}, *mask{};
+    unsigned char* still_run{};  // W x H, see warp()
     cudaEvent_t ev0{}, ev1{};
     nvinfer1::IRuntime* runtime{};
     nvinfer1::ICudaEngine* engine{};
@@ -174,6 +193,8 @@ Gen::Gen(const char* engine_path, ID3D11Texture2D* real0, ID3D11Texture2D* real1
     for (auto** b : {&p->thumb[0], &p->thumb[1]}) CK(cudaMalloc(b, 3 * TH * TW * sizeof(float)));
     CK(cudaMalloc(&p->flow, 4 * FH * FW * sizeof(float)));
     CK(cudaMalloc(&p->mask, FH * FW * sizeof(float)));
+    CK(cudaMalloc(&p->still_run, W * H));
+    CK(cudaMemset(p->still_run, 0, W * H));
 
     std::ifstream f(engine_path, std::ios::binary);
     if (!f) throw std::runtime_error(std::string("can't open engine ") + engine_path);
@@ -199,7 +220,8 @@ Gen::~Gen() {
         if (sf) cudaDestroySurfaceObject(sf);
     for (auto* r : p->res)
         if (r) cudaGraphicsUnregisterResource(r);
-    for (void* b : {(void*)p->quarter[0], (void*)p->quarter[1], (void*)p->thumb[0], (void*)p->thumb[1], (void*)p->flow, (void*)p->mask})
+    for (void* b : {(void*)p->quarter[0], (void*)p->quarter[1], (void*)p->thumb[0], (void*)p->thumb[1], (void*)p->flow, (void*)p->mask,
+                    (void*)p->still_run})
         cudaFree(b);
     cudaEventDestroy(p->ev0);
     cudaEventDestroy(p->ev1);
@@ -236,11 +258,18 @@ void Gen::generate(int prev, int cur, int frames) {
     p->map(ids);
     for (int i = 0; i < frames; ++i) {  // frame i at t = (i+1)/(frames+1): one net run, one warp per generated frame
         warp<<<grid(W, H, BLOCK), BLOCK, 0, p->s>>>(p->surf[prev], p->surf[cur], p->flow, p->mask, p->surf[2 + i],
-                                                    (i + 1) / (frames + 1.f));
+                                                    (i + 1) / (frames + 1.f), p->still_run, i == 0);
         CK(cudaGetLastError());
     }
     p->unmap(ids);
     CK(cudaEventRecord(p->ev1, p->s));
+}
+
+void Gen::still_mask(unsigned char* dst) {  // 1 where the last generate() showed the blend, else 0 (for app_check.py)
+    std::vector<unsigned char> run(W * H);
+    CK(cudaMemcpyAsync(run.data(), p->still_run, W * H, cudaMemcpyDeviceToHost, p->s));
+    CK(cudaStreamSynchronize(p->s));
+    for (int i = 0; i < W * H; ++i) dst[i] = run[i] >= STILL_N;
 }
 
 void Gen::thumb(int slot, float* dst) {

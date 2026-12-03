@@ -27,6 +27,7 @@
 #include <dwrite.h>
 #include <dwmapi.h>
 #include <dxgi1_6.h>
+#include <pdh.h>
 #include <shellapi.h>
 #include <Windows.Graphics.Capture.Interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -36,11 +37,15 @@
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdarg>
 #include <cwctype>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -107,8 +112,8 @@ static void say(const char* fmt, ...) {
 }
 
 // the tray icon: all a user sees of the app when no game is running, and how errors reach them with no console
-constexpr UINT WM_TRAY = WM_APP + 1, IDM_LOG = 1, IDM_QUIT = 2, IDM_MODEL = 10, IDM_CAP = 20, IDM_MULT = 30;  // + index
-constexpr int HOTKEY_TOGGLE = 1, HOTKEY_QUIT = 2, HOTKEY_TEST = 3, HOTKEY_MODEL = 4;
+constexpr UINT WM_TRAY = WM_APP + 1, IDM_LOG = 1, IDM_QUIT = 2, IDM_MODEL = 10, IDM_CAP = 20, IDM_MULT = 50;  // + index
+constexpr int HOTKEY_TOGGLE = 1, HOTKEY_QUIT = 2, HOTKEY_TEST = 3, HOTKEY_MODEL = 4, HOTKEY_CLOCK_TEST = 5;
 
 // The flow nets a player can pick (tray menu or Ctrl+Alt+N), all checked frame by frame on the clips. Times are
 // generation per frame in the app on the stress game; dB vs Quality on held-out game clips.
@@ -123,10 +128,13 @@ static constexpr Model MODELS[] = {
 constexpr int N_MODELS = sizeof MODELS / sizeof MODELS[0];
 // GPU clock cap while framegen is on, removed when it turns off (other games run uncapped). Measured in COD with
 // framegen at a 60 fps cap: 1400 MHz took the GPU from ~55 W / 87 C (2000 MHz, throttling) to 36 W / 75 C at the same
-// latency. Setting clocks needs Framegen started as administrator.
-static constexpr int CAPS[] = {0, 1400, 1600};
+// latency. Cyberpunk needed 1600 (at 1400 it fell from 30 to 17 fps). Setting clocks needs Framegen started as
+// administrator. Ctrl+Alt+K runs the clock test: each cap in turn in the running game, then the lowest-power one that
+// keeps up.
+// The RTX 3050 Laptop's clock table runs 405..2100 MHz; uncapped it reached ~1950-1990 in games here.
+static constexpr int CAPS[] = {0, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000};
 constexpr int N_CAPS = sizeof CAPS / sizeof CAPS[0];
-static int g_cap;        // index into CAPS, saved in framegen.ini
+static int g_cap;        // index into CAPS; framegen.ini keeps the MHz (clock_cap_mhz)
 static int g_model;      // index into MODELS, saved in framegen.ini next to the exe
 static bool g_restart;   // a model change while on: restart the session with the new engine
 // shown frames per game frame (2..4), saved in framegen.ini; takes effect on the next game frame. 3x/4x warp the one
@@ -137,7 +145,9 @@ static std::string g_exe_dir;
 static NOTIFYICONDATAW g_tray{};
 static std::wstring g_status = L"Off";
 static std::string g_log_path;
-static bool g_toggle, g_quit, g_test;  // set by the window procedure, handled by whichever loop is running
+static bool g_toggle, g_quit;  // set by the window procedure, handled by whichever loop is running
+static int g_test;             // the test the next session runs: 0 none, POWER_TEST (Ctrl+Alt+P), CLOCK_TEST (Ctrl+Alt+K)
+constexpr int POWER_TEST = 1, CLOCK_TEST = 2;
 static bool g_in_session;      // while on, the session's own 10 s log line covers the GPU
 struct GpuMonitor;
 static GpuMonitor* g_gpu;
@@ -175,7 +185,7 @@ static void apply_cap(bool on);
 static void set_cap(int i) {
     if (i == g_cap) return;
     g_cap = i;
-    WritePrivateProfileStringA("framegen", "clock_cap", std::to_string(i).c_str(), (g_exe_dir + "framegen.ini").c_str());
+    WritePrivateProfileStringA("framegen", "clock_cap_mhz", std::to_string(CAPS[i]).c_str(), (g_exe_dir + "framegen.ini").c_str());
     if (g_in_session) {
         apply_cap(false);
         apply_cap(true);
@@ -190,7 +200,8 @@ static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         (wp == HOTKEY_QUIT ? g_quit : g_toggle) = true;
-        if (wp == HOTKEY_TEST && !g_in_session) g_test = true;  // pressed while on, it just turns framegen off
+        if (!g_in_session)  // pressed while on, a test hotkey just turns framegen off
+            g_test = wp == HOTKEY_TEST ? POWER_TEST : wp == HOTKEY_CLOCK_TEST ? CLOCK_TEST : 0;
         return 0;
     case WM_TRAY:
         if (const UINT e = LOWORD(lp); e == WM_RBUTTONUP || e == WM_LBUTTONUP || e == WM_CONTEXTMENU) {
@@ -198,6 +209,7 @@ static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, (L"Framegen: " + g_status).c_str());
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"In your game: Ctrl+Alt+F on/off, Ctrl+Alt+Q quit");
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Ctrl+Alt+P: 15-minute power test (5 phases, then a summary in the log)");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Ctrl+Alt+K: 21-minute clock test (7 clock caps, then the best one in the log)");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Model (Ctrl+Alt+N cycles in-game):");
             for (int i = 0; i < N_MODELS; ++i)
@@ -241,19 +253,47 @@ static LRESULT CALLBACK app_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, m, wp, lp);
 }
 
-// GPU power, temperature, load, clock and throttling for the log, from a low-priority thread so a slow driver query can
-// never delay a frame. Watts come from the energy counter where the GPU has one (exact over the interval), else from
-// 1 s power samples. The NVIDIA driver installs nvml.dll; without it the log just leaves these out.
+// The machine stats for the log, sampled once a second on a lowest-priority thread so a slow query can never delay a
+// frame (the thread's own CPU time is logged as "logger ms/s" to show it). GPU, from NVML (nvml.dll comes with the
+// NVIDIA driver; left out without it): power (from the energy counter where the GPU has one, exact over the interval,
+// else 1 s samples), temperature, load, clock, throttling, peak VRAM. CPU: total load and the busiest core's (a game
+// held back by one thread shows a core near 100% while the GPU has room), the effective clock (base clock x "% Processor
+// Performance": it drops when the CPU throttles), the CPU time of the game (or the window in front) and of Framegen,
+// RAM, and AC vs battery (battery caps the GPU).
 struct GpuStats {
-    bool ok = false;
+    bool ok = false;  // the GPU part
     double watts = 0;
     int temp = -1, load = -1, mhz = -1, thermal_pct = 0, power_pct = 0;  // % of samples throttled for heat / power
+    int vram_peak_mb = -1, vram_total_mb = -1;  // the most video memory in use at any sample (all programs); 6 GB is tight
+    bool sys = false;  // the CPU / RAM / power part
+    double cpu_pct = 0, core_pct = 0, cpu_ghz = 0, game_cores = 0, self_cores = 0, ram_gb = 0, ram_total_gb = 0, logger_ms = 0;
+    int ac = -1, battery = -1;
 };
+static std::atomic<DWORD> g_game_pid{0};  // the game while on, the window in front while off: whose CPU time to log
 
 struct GpuMonitor {
     std::atomic<int64_t> sum_mw{0}, sum_mhz{0}, energy_mj{-1}, energy_t{0};
-    std::atomic<int> samples{0}, thermal{0}, power_capped{0}, temp{-1}, load{-1};
+    std::atomic<int> samples{0}, thermal{0}, power_capped{0}, temp{-1}, load{-1}, vram_peak{-1}, vram_total{-1};
     int64_t last_mj = -1, last_t = 0;  // energy at the previous take()
+    std::mutex sys_m;  // the system sums below, shared with the sampling thread
+    double sum_cpu = 0, sum_core = 0, sum_ghz = 0, sum_game = 0, sum_self = 0, ram_gb = 0, ram_total_gb = 0;
+    int sys_n = 0, ac = -1, battery = -1;
+    std::atomic<int64_t> logger_cpu{0};       // the sampling thread's own CPU time so far, 100 ns
+    int64_t last_logger_cpu = 0, last_take_t = now_100ns();
+    std::atomic<int> last_mw{-1}, last_mhz{-1}, last_vram{-1};  // the newest GPU sample, for stall snapshots
+    // Stall snapshots: when the game stops sending frames (stall()), every 1 s sample around it goes to the log, so a
+    // half-second freeze shows what the machine was doing (a 10 s average would bury it): GPU, CPU and its busiest core,
+    // DPC / interrupt time (drivers holding the CPU), the game's disk reads and writes, how busy the disks were, pages
+    // read back from the page file (RAM ran short), free RAM, and how long our own NVML query took (if the driver query
+    // itself blocked, it shows here).
+    struct Second { int64_t t, dt; double nvml_ms, cpu, core, dpc, irq, game, read_mb, write_mb, disk_busy, pages_in, ram_free_gb; int load, mhz, watts, vram_mb; };
+    std::deque<Second> seconds;  // the last 10, sampling thread only
+    std::mutex stall_m;
+    std::vector<std::pair<int64_t, int64_t>> stalls;  // [last frame, next frame] of each stall not yet logged
+    void stall(int64_t from, int64_t to) {
+        std::lock_guard l(stall_m);
+        if (stalls.size() < 16) stalls.emplace_back(from, to);
+    }
     std::atomic<bool> stop{false};
     std::thread thread;
     void* gpu = nullptr;  // the NVML device, for the clock cap
@@ -266,7 +306,10 @@ struct GpuMonitor {
 
     GpuMonitor() {
         HMODULE dll = LoadLibraryW(L"nvml.dll");
-        if (!dll) return;
+        if (!dll) {
+            start(nullptr, {});
+            return;
+        }
         lock_clocks = (decltype(lock_clocks))GetProcAddress(dll, "nvmlDeviceSetGpuLockedClocks");
         reset_clocks = (decltype(reset_clocks))GetProcAddress(dll, "nvmlDeviceResetGpuLockedClocks");
         using Init = int (*)();
@@ -276,6 +319,9 @@ struct GpuMonitor {
         using GetU64 = int (*)(void*, unsigned long long*);
         struct Rates { unsigned gpu, memory; };
         using GetRates = int (*)(void*, Rates*);
+        struct Memory { unsigned long long total, free, used; };  // nvmlMemory_t, bytes
+        using GetMemory = int (*)(void*, Memory*);
+        const auto memory = (GetMemory)GetProcAddress(dll, "nvmlDeviceGetMemoryInfo");
         const auto init = (Init)GetProcAddress(dll, "nvmlInit_v2");
         const auto handle = (GetHandle)GetProcAddress(dll, "nvmlDeviceGetHandleByIndex_v2");
         const auto power = (GetU)GetProcAddress(dll, "nvmlDeviceGetPowerUsage");
@@ -286,32 +332,187 @@ struct GpuMonitor {
         auto reasons = (GetU64)GetProcAddress(dll, "nvmlDeviceGetCurrentClocksEventReasons");
         if (!reasons) reasons = (GetU64)GetProcAddress(dll, "nvmlDeviceGetCurrentClocksThrottleReasons");
         void* dev = nullptr;
-        if (!init || !handle || !power || !temperature || !rates || init() != 0 || handle(0, &dev) != 0) return;
+        if (!init || !handle || !power || !temperature || !rates || init() != 0 || handle(0, &dev) != 0) {
+            start(nullptr, {});
+            return;
+        }
         gpu = dev;
-        thread = std::thread([=, this] {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-            while (!stop) {
-                unsigned mw = 0, t, mhz;
-                unsigned long long why, mj;
-                Rates r;
-                if (power(dev, &mw) == 0) {
-                    sum_mw += mw;
-                    if (clock && clock(dev, 0 /* NVML_CLOCK_GRAPHICS */, &mhz) == 0) sum_mhz += mhz;
-                    if (reasons && reasons(dev, &why) == 0) {
-                        thermal += (why & (0x8 | 0x20 | 0x40 | 0x80)) != 0;  // HW slowdown, SW/HW thermal slowdown
-                        power_capped += (why & (0x4 | 0x100)) != 0;          // SW power cap, HW power brake
-                    }
-                    ++samples;
+        start(dev, [=, this] {
+            unsigned mw = 0, t, mhz;
+            unsigned long long why, mj;
+            Rates r;
+            if (power(dev, &mw) == 0) {
+                sum_mw += mw;
+                last_mw = (int)mw;
+                if (clock && clock(dev, 0 /* NVML_CLOCK_GRAPHICS */, &mhz) == 0) {
+                    sum_mhz += mhz;
+                    last_mhz = (int)mhz;
                 }
-                if (energy && energy(dev, &mj) == 0) {
-                    energy_mj = (int64_t)mj;
-                    energy_t = now_100ns();
+                if (reasons && reasons(dev, &why) == 0) {
+                    thermal += (why & (0x8 | 0x20 | 0x40 | 0x80)) != 0;  // HW slowdown, SW/HW thermal slowdown
+                    power_capped += (why & (0x4 | 0x100)) != 0;          // SW power cap, HW power brake
                 }
-                if (temperature(dev, 0, &t) == 0) temp = (int)t;
-                if (rates(dev, &r) == 0) load = (int)r.gpu;
-                Sleep(1000);
+                ++samples;
+            }
+            if (energy && energy(dev, &mj) == 0) {
+                energy_mj = (int64_t)mj;
+                energy_t = now_100ns();
+            }
+            if (temperature(dev, 0, &t) == 0) temp = (int)t;
+            if (rates(dev, &r) == 0) load = (int)r.gpu;
+            if (Memory m; memory && memory(dev, &m) == 0) {
+                vram_peak = std::max(vram_peak.load(), (int)(m.used >> 20));
+                vram_total = (int)(m.total >> 20);
+                last_vram = (int)(m.used >> 20);
             }
         });
+    }
+
+    // the sampling thread: the GPU sample (if NVML is there), then the system sample, once a second
+    void start(void* dev, std::function<void()> gpu_sample) {
+        thread = std::thread([this, dev, gpu_sample] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            using QuerySys = LONG(WINAPI*)(int, void*, ULONG, ULONG*);
+            const auto query = (QuerySys)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+            struct Core { LARGE_INTEGER idle, kernel, user, dpc, irq; ULONG irqs; };  // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
+            SYSTEM_INFO si;
+            GetSystemInfo(&si);
+            std::vector<Core> was(si.dwNumberOfProcessors), now_c(si.dwNumberOfProcessors);
+            bool have_was = false;
+            DWORD base_mhz = 0, size = sizeof base_mhz;
+            RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"~MHz", RRF_RT_REG_DWORD,
+                         nullptr, &base_mhz, &size);
+            PDH_HQUERY pq = nullptr;
+            PDH_HCOUNTER perf = nullptr, dpc = nullptr, irq = nullptr, disk_idle = nullptr, pages_in = nullptr;
+            if (PdhOpenQueryW(nullptr, 0, &pq) == ERROR_SUCCESS) {
+                PdhAddEnglishCounterW(pq, L"\\Processor Information(_Total)\\% Processor Performance", 0, &perf);
+                PdhAddEnglishCounterW(pq, L"\\Processor(_Total)\\% DPC Time", 0, &dpc);
+                PdhAddEnglishCounterW(pq, L"\\Processor(_Total)\\% Interrupt Time", 0, &irq);
+                PdhAddEnglishCounterW(pq, L"\\PhysicalDisk(_Total)\\% Idle Time", 0, &disk_idle);
+                PdhAddEnglishCounterW(pq, L"\\Memory\\Pages Input/sec", 0, &pages_in);
+                PdhCollectQueryData(pq);
+            }
+            auto pdh = [](PDH_HCOUNTER c) {
+                PDH_FMT_COUNTERVALUE v;
+                return c && PdhGetFormattedCounterValue(c, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, nullptr, &v) == ERROR_SUCCESS ? v.doubleValue : -1.0;
+            };
+            IO_COUNTERS io_was{};
+            bool have_io = false;
+            auto cpu_time = [](HANDLE h) {  // kernel + user, 100 ns
+                FILETIME c, e, k, u;
+                return h && GetProcessTimes(h, &c, &e, &k, &u) ? (int64_t)(((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) +
+                                                                          ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime)) : -1;
+            };
+            DWORD game_pid = 0;
+            HANDLE game_h = nullptr;
+            int64_t game_was = -1, self_was = cpu_time(GetCurrentProcess()), t_was = now_100ns();
+            while (!stop) {
+                const int64_t g0 = now_100ns();
+                if (dev) gpu_sample();
+                const double nvml_ms = (now_100ns() - g0) / 1e4;
+                const int64_t t = now_100ns(), dt = std::max<int64_t>(t - t_was, 1);
+                t_was = t;
+                double cpu = -1, core = -1, ghz = -1, game = -1, self = -1;
+                ULONG got = 0;
+                if (query && query(8 /* SystemProcessorPerformanceInformation */, now_c.data(),
+                                   (ULONG)(now_c.size() * sizeof(Core)), &got) == 0) {
+                    if (have_was) {
+                        int64_t busy = 0, all = 0;
+                        core = 0;
+                        for (size_t i = 0; i < now_c.size(); ++i) {
+                            const int64_t a = (now_c[i].kernel.QuadPart - was[i].kernel.QuadPart) + (now_c[i].user.QuadPart - was[i].user.QuadPart);
+                            const int64_t b = a - (now_c[i].idle.QuadPart - was[i].idle.QuadPart);
+                            busy += b;
+                            all += a;
+                            if (a > 0) core = std::max(core, 100.0 * b / a);
+                        }
+                        cpu = all > 0 ? 100.0 * busy / all : 0;
+                    }
+                    was = now_c;
+                    have_was = true;
+                }
+                const bool pdh_ok = pq && PdhCollectQueryData(pq) == ERROR_SUCCESS;
+                if (const double p = pdh_ok ? pdh(perf) : -1; p >= 0 && base_mhz) ghz = base_mhz * p / 100 / 1000;
+                double read_mb = -1, write_mb = -1;
+                if (const DWORD pid = g_game_pid; pid != game_pid) {
+                    if (game_h) CloseHandle(game_h);
+                    game_pid = pid;
+                    game_h = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+                    game_was = cpu_time(game_h);
+                    have_io = game_h && GetProcessIoCounters(game_h, &io_was);
+                } else {
+                    if (const int64_t g = cpu_time(game_h); g >= 0 && game_was >= 0) {
+                        game = (double)(g - game_was) / dt;
+                        game_was = g;
+                    }
+                    if (IO_COUNTERS io; have_io && GetProcessIoCounters(game_h, &io)) {
+                        read_mb = (io.ReadTransferCount - io_was.ReadTransferCount) / 1048576.0 / (dt / 1e7);
+                        write_mb = (io.WriteTransferCount - io_was.WriteTransferCount) / 1048576.0 / (dt / 1e7);
+                        io_was = io;
+                    }
+                }
+                if (const int64_t s = cpu_time(GetCurrentProcess()); s >= 0) {
+                    self = (double)(s - self_was) / dt;
+                    self_was = s;
+                }
+                MEMORYSTATUSEX ms{sizeof ms};
+                GlobalMemoryStatusEx(&ms);
+                SYSTEM_POWER_STATUS ps;
+                const bool power_ok = GetSystemPowerStatus(&ps);
+                {
+                    std::lock_guard l(sys_m);
+                    if (cpu >= 0) {
+                        sum_cpu += cpu;
+                        sum_core += core;
+                        sum_ghz += std::max(ghz, 0.0);
+                        sum_game += std::max(game, 0.0);
+                        sum_self += std::max(self, 0.0);
+                        ++sys_n;
+                    }
+                    ram_gb = (ms.ullTotalPhys - ms.ullAvailPhys) / 1073741824.0;
+                    ram_total_gb = ms.ullTotalPhys / 1073741824.0;
+                    ac = power_ok && ps.ACLineStatus != 255 ? ps.ACLineStatus : -1;
+                    battery = power_ok && ps.BatteryLifePercent != 255 ? ps.BatteryLifePercent : -1;
+                }
+                const double idle = pdh_ok ? pdh(disk_idle) : -1;
+                seconds.push_back({t, dt, nvml_ms, cpu, core, pdh_ok ? pdh(dpc) : -1, pdh_ok ? pdh(irq) : -1, game, read_mb, write_mb,
+                                   idle >= 0 ? std::clamp(100 - idle, 0.0, 100.0) : -1, pdh_ok ? pdh(pages_in) : -1,
+                                   ms.ullAvailPhys / 1073741824.0, dev ? load.load() : -1, dev ? last_mhz.load() : -1,
+                                   dev ? last_mw.load() / 1000 : -1, dev ? last_vram.load() : -1});
+                if (seconds.size() > 10) seconds.pop_front();
+                log_stalls(t);
+                if (FILETIME c, e, k, u; GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u))
+                    logger_cpu = (int64_t)(((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime));
+                Sleep(1000);
+            }
+            if (game_h) CloseHandle(game_h);
+            if (pq) PdhCloseQuery(pq);
+        });
+    }
+    // stalls whose next second has been sampled: each 1 s sample from a second before to a second after, timed from
+    // the frame that ended the stall
+    void log_stalls(int64_t now) {
+        std::vector<std::pair<int64_t, int64_t>> ready;
+        {
+            std::lock_guard l(stall_m);
+            for (auto it = stalls.begin(); it != stalls.end();)
+                if (now - it->second >= 12'000'000) {
+                    ready.push_back(*it);
+                    it = stalls.erase(it);
+                } else {
+                    ++it;
+                }
+        }
+        for (const auto& [from, to] : ready) {
+            say("game stall %.0f ms; each second around it (time = end of that second, from the frame that ended the stall):\n", (to - from) / 1e4);
+            for (const Second& s : seconds) {
+                if (s.t < from - 10'000'000 || s.t - s.dt > to + 10'000'000) continue;
+                say("    [%+5.1f s] GPU %d%% %d MHz %d W VRAM %.2f GB | CPU %.0f%% busiest core %.0f%% DPC %.1f%% interrupts %.1f%% | "
+                    "game %.2f cores, disk read %.1f MB/s write %.1f MB/s | disks busy %.0f%% | paged in %.0f/s | RAM free %.1f GB | NVML %.1f ms\n",
+                    (s.t - to) / 1e7, s.load, s.mhz, s.watts, s.vram_mb / 1024.0, s.cpu, s.core, s.dpc, s.irq, s.game, s.read_mb,
+                    s.write_mb, s.disk_busy, s.pages_in, s.ram_free_gb, s.nvml_ms);
+            }
+        }
     }
     ~GpuMonitor() {
         stop = true;
@@ -320,6 +521,8 @@ struct GpuMonitor {
     GpuStats take() {  // averages since the last call
         GpuStats s;
         const int n = samples.exchange(0), th = thermal.exchange(0), pc = power_capped.exchange(0);
+        s.vram_peak_mb = vram_peak.exchange(-1);
+        s.vram_total_mb = vram_total;
         const int64_t mw = sum_mw.exchange(0), mhz = sum_mhz.exchange(0), e = energy_mj, et = energy_t;
         if (n) {
             s.ok = true;
@@ -329,17 +532,53 @@ struct GpuMonitor {
             s.power_pct = 100 * pc / n;
             s.temp = temp;
             s.load = load;
-            if (e >= 0 && last_mj >= 0 && et > last_t + 5'000'000) s.watts = (e - last_mj) / 1000.0 / ((et - last_t) / 1e7);
+            // the energy counter is exact over the interval, but it sometimes jumps (40 W logged for an idle GPU at
+            // 210 MHz, likely as it wakes from sleep): keep the 1 s power samples' mean then
+            if (e >= 0 && last_mj >= 0 && et > last_t + 5'000'000)
+                if (const double ew = (e - last_mj) / 1000.0 / ((et - last_t) / 1e7); ew >= 0 && ew <= s.watts * 1.5 + 5)
+                    s.watts = ew;
         }
         last_mj = e;
         last_t = et;
+        {
+            std::lock_guard l(sys_m);
+            if (sys_n) {
+                s.sys = true;
+                s.cpu_pct = sum_cpu / sys_n;
+                s.core_pct = sum_core / sys_n;
+                s.cpu_ghz = sum_ghz / sys_n;
+                s.game_cores = sum_game / sys_n;
+                s.self_cores = sum_self / sys_n;
+            }
+            s.ram_gb = ram_gb;
+            s.ram_total_gb = ram_total_gb;
+            s.ac = ac;
+            s.battery = battery;
+            sum_cpu = sum_core = sum_ghz = sum_game = sum_self = 0;
+            sys_n = 0;
+        }
+        const int64_t now = now_100ns(), lc = logger_cpu;
+        s.logger_ms = (lc - last_logger_cpu) / 1e4 / std::max((now - last_take_t) / 1e7, 1e-3);
+        last_logger_cpu = lc;
+        last_take_t = now;
         return s;
     }
     static std::string text(const GpuStats& s) {
-        if (!s.ok) return "GPU n/a";
-        char b[128];
-        snprintf(b, sizeof b, "GPU %.1f W, %d C, %d%% load, %d MHz, throttled: heat %d%% power %d%%", s.watts, s.temp, s.load,
-                 s.mhz, s.thermal_pct, s.power_pct);
+        char b[400];
+        int n = s.ok ? snprintf(b, sizeof b, "GPU %.1f W, %d C, %d%% load, %d MHz, throttled: heat %d%% power %d%%", s.watts,
+                                s.temp, s.load, s.mhz, s.thermal_pct, s.power_pct)
+                     : snprintf(b, sizeof b, "GPU n/a");
+        auto add = [&](const char* fmt, auto... a) {
+            if (n > 0 && n < (int)sizeof b) n += snprintf(b + n, sizeof b - n, fmt, a...);
+        };
+        if (s.vram_peak_mb >= 0) add(", VRAM peak %.2f of %.1f GB", s.vram_peak_mb / 1024.0, s.vram_total_mb / 1024.0);
+        if (s.sys)
+            add(", CPU %.0f%% (busiest core %.0f%%) at %.2f GHz, game %.2f cores, framegen %.2f cores", s.cpu_pct, s.core_pct,
+                s.cpu_ghz, s.game_cores, s.self_cores);
+        if (s.ram_total_gb > 0) add(", RAM %.1f of %.1f GB", s.ram_gb, s.ram_total_gb);
+        if (s.ac == 1) add(", on AC");
+        if (s.ac == 0) add(", ON BATTERY %d%%", s.battery);
+        add(", logger %.2f ms/s", s.logger_ms);
         return b;
     }
 };
@@ -365,9 +604,26 @@ static void apply_cap(bool on) {
     }
 }
 
+// the clock test's caps: like apply_cap, for one phase (0 = uncapped); marks the cap active so turning off removes it
+static bool set_test_clock(int mhz) {
+    if (!g_gpu) return false;
+    const std::string ini = g_exe_dir + "framegen.ini";
+    const int st = mhz ? g_gpu->cap_clock(mhz) : g_gpu->uncap_clock();
+    if (st != 0) {
+        say("  couldn't set the GPU clock for this phase (NVML error %d)%s\n", st, st == 4 ? ": Framegen isn't running as administrator" : "");
+        return false;
+    }
+    WritePrivateProfileStringA("framegen", "cap_active", mhz ? "1" : "0", ini.c_str());
+    return true;
+}
+
 static void log_gpu_off() {
     wchar_t title[256] = L"";
-    GetWindowTextW(GetForegroundWindow(), title, 256);
+    const HWND front = GetForegroundWindow();
+    DWORD pid = 0;
+    GetWindowThreadProcessId(front, &pid);
+    g_game_pid = pid;
+    GetWindowTextW(front, title, 256);
     std::wstring t;
     for (const wchar_t c : std::wstring(title))
         if (c >= 32 && c != 0x200B) t += c;  // some games pad their titles with zero-width spaces
@@ -495,7 +751,9 @@ static bool run(HWND game, const Opts& o) {
                               wc.lpszClassName, L"framegen overlay", WS_POPUP, r.left, r.top, size.Width, size.Height,
                               nullptr, nullptr, wc.hInstance, nullptr);
     SetLayeredWindowAttributes(ov, 0, 255, LWA_ALPHA);
-    SetWindowDisplayAffinity(ov, WDA_EXCLUDEFROMCAPTURE);
+    // hidden from screenshots and screen recorders; FRAMEGEN_VISIBLE_TO_CAPTURE=1 lets them see it (checking the badge,
+    // recording what framegen shows)
+    if (!getenv("FRAMEGEN_VISIBLE_TO_CAPTURE")) SetWindowDisplayAffinity(ov, WDA_EXCLUDEFROMCAPTURE);
 
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Width = size.Width;
@@ -534,11 +792,34 @@ static bool run(HWND game, const Opts& o) {
     winrt::com_ptr<IDWriteTextFormat> font;
     winrt::check_hresult(dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
                                               DWRITE_FONT_STRETCH_NORMAL, 16, L"en-us", font.put()));
-    winrt::com_ptr<ID2D1SolidColorBrush> badge_bg, badge_on, badge_off;
+    font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    winrt::com_ptr<ID2D1SolidColorBrush> badge_bg, badge_on, badge_off, temp_ok, temp_warm, temp_hot;
     winrt::check_hresult(d2->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.65f), badge_bg.put()));
     winrt::check_hresult(d2->CreateSolidColorBrush(D2D1::ColorF(0.45f, 1.f, 0.45f), badge_on.put()));
     winrt::check_hresult(d2->CreateSolidColorBrush(D2D1::ColorF(1.f, 0.85f, 0.3f), badge_off.put()));
-    std::wstring badge = generating ? L"framegen ON" : L"framegen pass-through";
+    winrt::check_hresult(d2->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.92f, 0.92f), temp_ok.put()));
+    winrt::check_hresult(d2->CreateSolidColorBrush(D2D1::ColorF(1.f, 0.78f, 0.2f), temp_warm.put()));
+    winrt::check_hresult(d2->CreateSolidColorBrush(D2D1::ColorF(1.f, 0.35f, 0.3f), temp_hot.put()));
+    // the badge: one line, its background sized to the text; the GPU temperature in white, yellow from 80 C, red from 85
+    std::wstring badge;
+    winrt::com_ptr<IDWriteTextLayout> badge_layout;
+    float badge_w = 0;
+    auto set_badge = [&](std::wstring text) {
+        const int temp = g_gpu ? g_gpu->temp.load() : -1;
+        const UINT32 temp_at = (UINT32)text.size();
+        if (temp > 0) text += L" · GPU " + std::to_wstring(temp) + L"°C";
+        if (text == badge && badge_layout) return;
+        badge = text;
+        badge_layout = nullptr;
+        winrt::check_hresult(dw->CreateTextLayout(text.c_str(), (UINT32)text.size(), font.get(), 2000, 40, badge_layout.put()));
+        if (temp > 0)
+            badge_layout->SetDrawingEffect(temp >= 85 ? temp_hot.get() : temp >= 80 ? temp_warm.get() : temp_ok.get(),
+                                           {temp_at + 3, (UINT32)text.size() - temp_at - 3});
+        DWRITE_TEXT_METRICS m;
+        badge_layout->GetMetrics(&m);
+        badge_w = m.widthIncludingTrailingWhitespace;
+    };
+    set_badge(generating ? L"Framegen on" : L"Framegen pass-through");
 
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
@@ -572,7 +853,7 @@ static bool run(HWND game, const Opts& o) {
     Pending queue[REAL + 1]{};                     // the generated frames in order, then [REAL] the real frame after them
     std::vector<int64_t> frame_t, arrive, delivered, picked_up, gen_us, gaps;
     int64_t interval = 0, last_ft = 0;  // smoothed game frame interval, game time of the previous frame
-    int skipped = 0, stats_fail = 0, cur = 0, dumped = 0, n_cuts = 0, n_late = 0;
+    int skipped = 0, stats_fail = 0, cur = 0, dumped = 0, n_cuts = 0, n_late = 0, n_stalls = 0;
     bool have_prev = false, standby = false;
     int k_eff = g_mult, mult_was = g_mult;  // the multiplier in use: the chosen one, or less while it won't fit
     // a step down for latency within 10 s of a step up is flapping (latency hovering at the threshold flipped 3x <-> 4x
@@ -584,7 +865,7 @@ static bool run(HWND game, const Opts& o) {
     for (auto& t : thumbs) t.resize(3 * CutDetector::N);
     std::vector<int64_t> recent_lat;  // real frame -> screen since the last standby decision
     std::vector<int64_t> hb_lat, hb_gen;  // since the last log line, with the counters below
-    int hb_frames = 0, hb_presents = 0, hb_cuts = 0, hb_late = 0;
+    int hb_frames = 0, hb_presents = 0, hb_cuts = 0, hb_late = 0, hb_stalls = 0;
     int64_t hb_gap = 0, hb_t = now_100ns();
     auto poll = [&] {
         DXGI_FRAME_STATISTICS st;
@@ -604,9 +885,8 @@ static bool run(HWND game, const Opts& o) {
     auto present = [&](Pending& p) {
         ctx->CopyResource(back.get(), p.tex);
         d2->BeginDraw();
-        d2->FillRectangle(D2D1::RectF(8, 8, 300, 34), badge_bg.get());
-        d2->DrawText(badge.c_str(), (UINT32)badge.size(), font.get(), D2D1::RectF(16, 10, 300, 34),
-                     generating && !standby ? badge_on.get() : badge_off.get());
+        d2->FillRectangle(D2D1::RectF(8, 8, 8 + badge_w + 16, 35), badge_bg.get());
+        d2->DrawTextLayout(D2D1::Point2F(16, 10), badge_layout.get(), generating && !standby ? badge_on.get() : badge_off.get());
         d2->EndDraw();
         sc->Present(0, tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
         ++badge_presents;
@@ -656,8 +936,8 @@ static bool run(HWND game, const Opts& o) {
         const double game_fps = frame_t.size() > 1 ? (frame_t.size() - 1) * 1e7 / (frame_t.back() - frame_t.front()) : 0;
         int64_t longest_gap = 0;
         for (size_t i = 1; i < frame_t.size(); ++i) longest_gap = std::max(longest_gap, frame_t[i] - frame_t[i - 1]);
-        say("  game frames %zu (%.1f fps), longest gap %.0f ms, skipped as stale %d, stats failures %d, scene cuts %d, late middles %d, standby %s\n",
-               frame_t.size(), game_fps, longest_gap / 1e4, skipped, stats_fail, n_cuts, n_late, standby ? "on" : "off");
+        say("  game frames %zu (%.1f fps), longest gap %.0f ms, skipped as stale %d, stats failures %d, scene cuts %d, late middles %d, stalls %d, standby %s\n",
+               frame_t.size(), game_fps, longest_gap / 1e4, skipped, stats_fail, n_cuts, n_late, n_stalls, standby ? "on" : "off");
         say("  on screen: %d real + %d generated = %.1f fps shown\n", shown_real, shown_gen, (shown_real + shown_gen) / elapsed);
         if (n_spacing)
             say("  spacing on screen: 1 refresh %.0f%%, 2 refreshes %.0f%%, 3 refreshes %.0f%%, 4+ %.0f%% (%d), longest between presents %.0f ms\n",
@@ -675,38 +955,56 @@ static bool run(HWND game, const Opts& o) {
         for (auto* v : {&frame_t, &arrive, &delivered, &picked_up, &gen_us, &gaps}) v->clear();
         presents.clear();
         displayed.clear();
-        skipped = stats_fail = n_cuts = n_late = 0;
+        skipped = stats_fail = n_cuts = n_late = n_stalls = 0;
         report_t = now_100ns();
     };
 
     // Power test (Ctrl+Alt+P): where framegen's extra watts go. Same game scene, 5 phases; each phase's averages skip its
     // first minute so temperatures and clocks settle. The last phase repeats the first, to show drift. The game-alone
     // phase hides the overlay and stops all our GPU work, but capture keeps running.
+    // Clock test (Ctrl+Alt+K): frame generation under each GPU clock cap in turn, high and low caps interleaved so heat
+    // built up in one phase doesn't all land on the next, uncapped last; then the lowest-power cap that keeps the game
+    // within 3% of its best frame rate. The player's own cap comes back afterwards.
     enum Phase { GEN, DUP, PASS, ALONE };
-    struct TestPhase { Phase phase; const char* name; };
-    static constexpr TestPhase TEST[] = {{GEN, "frame generation"}, {DUP, "overlay showing each real frame twice, no network"},
-                                         {PASS, "overlay only"}, {ALONE, "game alone (overlay off)"}, {GEN, "frame generation again"}};
-    constexpr int N_TEST = sizeof TEST / sizeof TEST[0];
-    struct PhaseSum { double watts = 0, temp = 0, mhz = 0, load = 0, game = 0, shown = 0, thermal = 0; int n = 0; };
-    PhaseSum sums[N_TEST];
+    struct TestPhase { Phase phase; const char* name; int cap; };  // cap: MHz for the clock test, 0 uncapped, -1 unchanged
+    static constexpr TestPhase POWER_PHASES[] = {{GEN, "frame generation", -1}, {DUP, "overlay showing each real frame twice, no network", -1},
+                                                 {PASS, "overlay only", -1}, {ALONE, "game alone (overlay off)", -1},
+                                                 {GEN, "frame generation again", -1}};
+    static constexpr TestPhase CLOCK_PHASES[] = {{GEN, "1500 MHz", 1500}, {GEN, "1200 MHz", 1200}, {GEN, "1700 MHz", 1700},
+                                                 {GEN, "1300 MHz", 1300}, {GEN, "1600 MHz", 1600}, {GEN, "1400 MHz", 1400},
+                                                 {GEN, "uncapped", 0}};
+    struct PhaseSum { double watts = 0, temp = 0, mhz = 0, load = 0, game = 0, shown = 0, thermal = 0, gen = 0, lat = 0, core = 0; int n = 0, hitches = 0; };
+    PhaseSum sums[8];
     const char* test_env = getenv("FRAMEGEN_TEST_SECONDS");  // shorter phases, for checking the test itself
     const int64_t phase_len = (test_env ? atoi(test_env) : 180) * 10'000'000LL;
     const int64_t settle = std::min<int64_t>(600'000'000, phase_len / 3);
-    bool testing = std::exchange(g_test, false) && generating && !fixed_delay;
+    const int test_kind = std::exchange(g_test, 0);
+    bool testing = test_kind && generating && !fixed_delay;
+    const TestPhase* TEST = test_kind == CLOCK_TEST ? CLOCK_PHASES : POWER_PHASES;
+    const int N_TEST = test_kind == CLOCK_TEST ? (int)std::size(CLOCK_PHASES) : (int)std::size(POWER_PHASES);
+    const char* test_name = test_kind == CLOCK_TEST ? "clock test" : "power test";
     int test_i = 0;
+    bool caps_ok = true;  // every clock test cap took effect
     int64_t phase_t = now_100ns();
     Phase phase = GEN;
     if (testing) {
-        say("power test: %d phases of %lld s, averages skip each phase's first %lld s\n", N_TEST, phase_len / 10'000'000, settle / 10'000'000);
+        say("%s: %d phases of %lld s, averages skip each phase's first %lld s\n", test_name, N_TEST, phase_len / 10'000'000, settle / 10'000'000);
         say("  phase 1/%d: %s\n", N_TEST, TEST[0].name);
+        if (TEST[0].cap >= 0) caps_ok &= set_test_clock(TEST[0].cap);
     }
 
     const bool follow_focus = seconds == 0;
     bool stop = false, visible = true;
-    tray_set(testing ? L"Power test in " + std::wstring(title) : L"On in " + std::wstring(title), true);
+    tray_set(testing ? (test_kind == CLOCK_TEST ? L"Clock test in " : L"Power test in ") + std::wstring(title) : L"On in " + std::wstring(title), true);
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(game, &pid);
+        g_game_pid = pid;
+    }
     g_in_session = true;
     if (g_gpu) g_gpu->take();  // start the session's GPU average fresh
     int rate_frames = 0;  // game frames (stale ones too) since rate_t, for standby
+    bool rate_stall = false;  // the game stalled since rate_t: no multiplier decision from this window
     int64_t rate_t = now_100ns();
     const int64_t start = now_100ns(), end = seconds ? start + seconds * 10'000'000LL : INT64_MAX;
     while (!stop && now_100ns() < end && IsWindow(game)) {
@@ -719,7 +1017,7 @@ static bool run(HWND game, const Opts& o) {
                 say("  %s\n", front ? "game back in front: showing again" : "another window in front: paused");
                 tray_set(front ? L"On in " + std::wstring(title) : L"Paused (game not in front)", front);
                 hb_t = now_100ns();
-                hb_frames = hb_presents = hb_cuts = hb_late = 0;
+                hb_frames = hb_presents = hb_cuts = hb_late = hb_stalls = 0;
                 hb_gap = 0;
                 hb_lat.clear();
                 hb_gen.clear();
@@ -760,20 +1058,41 @@ static bool run(HWND game, const Opts& o) {
         const int64_t now = now_100ns();
         if (testing && now - phase_t >= phase_len) {  // next phase, or the summary
             if (++test_i == N_TEST) {
-                say("power test summary (averages after each phase's first %lld s):\n", settle / 10'000'000);
-                say("  %-52s %7s %5s %6s %6s %7s %7s %10s\n", "phase", "GPU W", "C", "MHz", "load", "game", "shown", "heat-thr.");
+                say("%s summary (averages after each phase's first %lld s; hitches = 10 s windows with a gap over 100 ms):\n",
+                    test_name, settle / 10'000'000);
+                say("  %-52s %6s %5s %5s %5s %7s %7s %6s %7s %6s %8s %9s\n", "phase", "GPU W", "C", "MHz", "load", "game", "shown",
+                    "gen ms", "lat ms", "hitch", "CPU core", "heat-thr.");
+                int best = -1;
+                double best_game = 0;
+                for (int i = 0; i < N_TEST; ++i) best_game = std::max(best_game, sums[i].n ? sums[i].game / sums[i].n : 0);
                 for (int i = 0; i < N_TEST; ++i) {
                     const PhaseSum& p = sums[i];
                     const double n = p.n ? p.n : 1;
-                    say("  %d %-50s %7.1f %5.1f %6.0f %5.0f%% %7.1f %7.1f %9.0f%%\n", i + 1, TEST[i].name, p.watts / n, p.temp / n,
-                        p.mhz / n, p.load / n, p.game / n, p.shown / n, p.thermal / n);
+                    say("  %d %-50s %6.1f %5.1f %5.0f %4.0f%% %7.1f %7.1f %6.2f %7.1f %3d/%-2d %7.0f%% %8.0f%%\n", i + 1, TEST[i].name,
+                        p.watts / n, p.temp / n, p.mhz / n, p.load / n, p.game / n, p.shown / n, p.gen / n, p.lat / n, p.hitches,
+                        p.n, p.core / n, p.thermal / n);
+                    // by watts: they follow the clock at once, while temperature lags minutes behind (and so mostly
+                    // reflects the phase before)
+                    if (test_kind == CLOCK_TEST && p.n && p.game / n >= 0.97 * best_game && (best < 0 || p.watts / n < sums[best].watts / sums[best].n))
+                        best = i;
                 }
-                notify(L"Power test done. Framegen is back to normal; tell Claude to check the log.");
+                if (test_kind == CLOCK_TEST && !caps_ok)
+                    say("  some caps couldn't be set (see above), so this table doesn't compare clocks; no recommendation\n");
+                else if (best >= 0)
+                    say("  best cap: %s, the lowest power that keeps the game within 3%% of its best %.1f fps (%.1f W, %.1f C)\n", TEST[best].name,
+                        best_game, sums[best].watts / sums[best].n, sums[best].temp / sums[best].n);
+                notify(test_kind == CLOCK_TEST ? L"Clock test done. Framegen is back to your own clock cap; tell Claude to check the log."
+                                               : L"Power test done. Framegen is back to normal; tell Claude to check the log.");
+                if (test_kind == CLOCK_TEST) {
+                    apply_cap(false);
+                    apply_cap(true);
+                }
                 testing = false;
                 phase = GEN;
             } else {
                 phase = TEST[test_i].phase;
                 say("  phase %d/%d: %s\n", test_i + 1, N_TEST, TEST[test_i].name);
+                if (TEST[test_i].cap >= 0) caps_ok &= set_test_clock(TEST[test_i].cap);
             }
             ShowWindow(ov, phase == ALONE ? SW_HIDE : SW_SHOWNOACTIVATE);
             have_prev = false;
@@ -781,7 +1100,7 @@ static bool run(HWND game, const Opts& o) {
             for (auto& p : queue) p.active = false;
             phase_t = now;
             hb_t = now;  // log lines don't straddle phases
-            hb_frames = hb_presents = hb_cuts = hb_late = 0;
+            hb_frames = hb_presents = hb_cuts = hb_late = hb_stalls = 0;
             hb_gap = 0;
             hb_lat.clear();
             hb_gen.clear();
@@ -795,11 +1114,11 @@ static bool run(HWND game, const Opts& o) {
             };
             const double s = (now - hb_t) / 1e7;
             const GpuStats g = g_gpu ? g_gpu->take() : GpuStats{};
-            const double shown = hb_presents / s;
-            say("%sgame %.1f fps, shown %.1f fps, generation %.2f ms, real->screen %.1f ms, longest gap %.0f ms, cuts %d, late %d, standby %s, %s, %.2f J per shown frame\n",
-                testing ? ("[test " + std::to_string(test_i + 1) + "] ").c_str() : "", hb_frames / s, shown, med(hb_gen) / 1e3,
-                med(hb_lat) / 1e4, hb_gap / 1e4, hb_cuts, hb_late, standby ? "on" : "off", GpuMonitor::text(g).c_str(),
-                g.ok && shown > 0 ? g.watts / shown : 0.0);
+            const double shown = hb_presents / s, gen_ms = med(hb_gen) / 1e3, lat_ms = med(hb_lat) / 1e4;
+            say("%sgame %.1f fps, shown %.1f fps, generation %.2f ms, real->screen %.1f ms, longest gap %.0f ms, cuts %d, late %d, standby %s, %s, %.2f J per shown frame, %dx, stalls %d\n",
+                testing ? ("[test " + std::to_string(test_i + 1) + "] ").c_str() : "", hb_frames / s, shown, gen_ms,
+                lat_ms, hb_gap / 1e4, hb_cuts, hb_late, standby ? "on" : "off", GpuMonitor::text(g).c_str(),
+                g.ok && shown > 0 ? g.watts / shown : 0.0, k_eff, hb_stalls);
             if (testing && g.ok && now - phase_t >= settle) {
                 PhaseSum& p = sums[test_i];
                 p.watts += g.watts;
@@ -809,10 +1128,14 @@ static bool run(HWND game, const Opts& o) {
                 p.game += hb_frames / s;
                 p.shown += shown;
                 p.thermal += g.thermal_pct;
+                p.gen += gen_ms;
+                p.lat += lat_ms;
+                p.core += g.core_pct;
+                p.hitches += hb_gap > 1'000'000;
                 ++p.n;
             }
             hb_t = now;
-            hb_frames = hb_presents = hb_cuts = hb_late = 0;
+            hb_frames = hb_presents = hb_cuts = hb_late = hb_stalls = 0;
             hb_gap = 0;
             hb_lat.clear();
             hb_gen.clear();
@@ -836,6 +1159,17 @@ static bool run(HWND game, const Opts& o) {
         last_ft = ft;
         ++hb_frames;
         hb_gap = std::max(hb_gap, ft - prev_t);
+        // the game stalled (Cyberpunk: ~0.5 s, several times a minute): frames between two real frames that far apart
+        // would blend a half-second jump into garbage, so the real frame goes out as it is; and the 2 s window with the
+        // stall says nothing about which multiplier fits (it flipped 4x -> 3x -> 4x around each one)
+        // (and over 100 ms: the smoothed interval starts near zero, from the first two frames arriving together)
+        const bool stall = have_prev && interval && ft - prev_t > std::max<int64_t>(4 * interval, 1'000'000);
+        if (stall) {
+            ++n_stalls;
+            ++hb_stalls;
+            rate_stall = true;
+            if (g_gpu) g_gpu->stall(prev_t, ft);  // a snapshot of the machine around it, in the log
+        }
         winrt::com_ptr<ID3D11Texture2D> tex;
         winrt::check_hresult(frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>()
                                  ->GetInterface(IID_PPV_ARGS(tex.put())));
@@ -855,17 +1189,14 @@ static bool run(HWND game, const Opts& o) {
                 wchar_t b[96];
                 if (testing) {
                     const int left = (int)((phase_len - (t0 - phase_t)) / 10'000'000);
-                    swprintf(b, 96, L"power test %d/%d · %d:%02d left · %.0f fps", test_i + 1, N_TEST, left / 60, left % 60,
+                    swprintf(b, 96, L"%hs %d/%d · %d:%02d left · %.0f fps", test_name, test_i + 1, N_TEST, left / 60, left % 60,
                              badge_presents / s);
-                } else {
-                    const std::wstring on = L"framegen ON" + (o.model.empty() ? L"" : L" · " + o.model) + L" · " +
-                                            std::to_wstring(k_eff) + L"x · %.0f fps (game %.0f)";
-                    swprintf(b, 96, !generating ? L"framegen pass-through · %.0f fps"
-                                    : standby   ? L"framegen standby · %.0f fps"
-                                                : on.c_str(),
-                             badge_presents / s, badge_frames / s);
+                } else if (!generating || standby) {
+                    swprintf(b, 96, !generating ? L"Framegen pass-through · %.0f fps" : L"Framegen standby · %.0f fps", badge_presents / s);
+                } else {  // the model is in the tray menu; the badge keeps to what changes
+                    swprintf(b, 96, L"Framegen %dx · %.0f fps · game %.0f", k_eff, badge_presents / s, badge_frames / s);
                 }
-                badge = b;
+                set_badge(b);
             }
             badge_t = t0;
             badge_presents = badge_frames = 0;
@@ -886,7 +1217,7 @@ static bool run(HWND game, const Opts& o) {
                 std::nth_element(recent_lat.begin(), recent_lat.begin() + recent_lat.size() / 2, recent_lat.end());
                 excess = (double)recent_lat[recent_lat.size() / 2] - interval * hold * 2 * (k_eff - 1) / k_eff - gen_us.back() * 10.0;
             }
-            if (generating && o.standby_allowed && !fixed_delay && !testing) {
+            if (generating && o.standby_allowed && !fixed_delay && !testing && !rate_stall) {
                 const int k_was = k_eff;
                 const bool was_standby = standby;
                 if (t0 - last_down_t > 600'000'000) up_hold = 100'000'000;
@@ -918,6 +1249,7 @@ static bool run(HWND game, const Opts& o) {
             recent_lat.clear();
             rate_t = t0;
             rate_frames = 0;
+            rate_stall = false;
 
             RECT now_r;  // follow the window if it moved
             if (SUCCEEDED(DwmGetWindowAttribute(game, DWMWA_EXTENDED_FRAME_BOUNDS, &now_r, sizeof(now_r))) &&
@@ -967,8 +1299,14 @@ static bool run(HWND game, const Opts& o) {
                         save_raw(ctx.get(), staging.get(), mids[j].get(),
                                  k == 2 ? p + "_mid.bgra" : p + "_t" + std::to_string(j + 1) + "of" + std::to_string(k) + ".bgra");
                     save_raw(ctx.get(), staging.get(), real[cur].get(), p + "_b.bgra");
+                    std::vector<unsigned char> still(size.Width * size.Height);  // pixels shown unwarped (gen.cu)
+                    gen->still_mask(still.data());
+                    if (FILE* f = fopen((p + "_still.u8").c_str(), "wb")) {
+                        fwrite(still.data(), 1, still.size(), f);
+                        fclose(f);
+                    }
                 }
-                if (!cut && !late) {
+                if (!cut && !late && !stall) {
                     const int64_t at = now_100ns();
                     for (int j = 0; j < k - 1; ++j) {
                         const int64_t content_t = prev_t + (ft - prev_t) * (j + 1) / k;
@@ -996,7 +1334,7 @@ static bool run(HWND game, const Opts& o) {
     CloseHandle(timer);
     print_report();
     if (!IsWindow(game)) say("the game closed; turning off\n");
-    if (testing) say("power test stopped early (turned off in phase %d/%d); no summary\n", test_i + 1, N_TEST);
+    if (testing) say("%s stopped early (turned off in phase %d/%d); no summary\n", test_name, test_i + 1, N_TEST);
     tray_set(L"Off", false);
     g_in_session = false;
     if (g_gpu) g_gpu->take();
@@ -1055,7 +1393,12 @@ int wmain(int argc, wchar_t** argv) try {
                                                                                          : g_exe_dir + "..\\..\\" + name;
     };
     g_model = std::clamp((int)GetPrivateProfileIntA("framegen", "model", 0, (g_exe_dir + "framegen.ini").c_str()), 0, N_MODELS - 1);
-    g_cap = std::clamp((int)GetPrivateProfileIntA("framegen", "clock_cap", 1, (g_exe_dir + "framegen.ini").c_str()), 0, N_CAPS - 1);
+    {  // the cap in MHz; older versions saved an index into {0, 1400, 1600}
+        const std::string ini = g_exe_dir + "framegen.ini";
+        int mhz = GetPrivateProfileIntA("framegen", "clock_cap_mhz", -1, ini.c_str());
+        if (mhz < 0) mhz = std::array{0, 1400, 1600}[std::clamp((int)GetPrivateProfileIntA("framegen", "clock_cap", 1, ini.c_str()), 0, 2)];
+        g_cap = (int)(std::min_element(std::begin(CAPS), std::end(CAPS), [&](int a, int b) { return abs(a - mhz) < abs(b - mhz); }) - CAPS);
+    }
     g_mult = std::clamp((int)GetPrivateProfileIntA("framegen", "multiplier", 2, (g_exe_dir + "framegen.ini").c_str()), 2, 4);
     o.engine = argc > 5 ? utf8(argv[5]) : engine_path(MODELS[g_model].engine);
 
@@ -1088,7 +1431,9 @@ int wmain(int argc, wchar_t** argv) try {
     o.standby_allowed = !(auto_env && strcmp(auto_env, "0") == 0);
 
     if (argc > 1) {  // scripted test run: console output only, no tray or log
-        g_test = getenv("FRAMEGEN_TEST_SECONDS") != nullptr;  // the power test, with phases of that length
+        // a test with phases of that length: the power test, or the clock test with FRAMEGEN_TEST=clock
+        if (getenv("FRAMEGEN_TEST_SECONDS"))
+            g_test = getenv("FRAMEGEN_TEST") && strcmp(getenv("FRAMEGEN_TEST"), "clock") == 0 ? CLOCK_TEST : POWER_TEST;
         if (const char* m = getenv("FRAMEGEN_MULT")) g_mult = std::clamp(atoi(m), 2, 4);
         GpuMonitor gpu;
         g_gpu = &gpu;
@@ -1098,6 +1443,7 @@ int wmain(int argc, wchar_t** argv) try {
             return 1;
         }
         run(game, o);
+        apply_cap(false);  // a clock test's cap
         g_gpu = nullptr;
         return 0;
     }
@@ -1123,6 +1469,8 @@ int wmain(int argc, wchar_t** argv) try {
     }
     if (!RegisterHotKey(app, HOTKEY_TEST, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P'))
         say("can't register Ctrl+Alt+P (another program uses it): no power test hotkey\n");
+    if (!RegisterHotKey(app, HOTKEY_CLOCK_TEST, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'K'))
+        say("can't register Ctrl+Alt+K (another program uses it): no clock test hotkey\n");
     if (!RegisterHotKey(app, HOTKEY_MODEL, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'N'))
         say("can't register Ctrl+Alt+N (another program uses it): pick the model from the tray menu\n");
     g_tray.cbSize = sizeof(g_tray);

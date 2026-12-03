@@ -6,6 +6,8 @@
 //   like a cutscene running at another frame rate (cost 4200 ~ 69 fps uncapped
 //   on the 3050). The cost is split over `draws` full-screen draws: one giant draw lets the GPU switch to other work
 //   (framegen) only every ~14 ms, which real games, made of many smaller draws, don't do.
+//   STRESS_STALL=N freezes the game for 0.5 s every N seconds, like Cyberpunk's streaming stalls (the scene keeps
+//   moving meanwhile, so the frame after a stall jumps).
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -100,8 +102,15 @@ int main(int argc, char** argv) try {
     double next = start;
     int frames = 0, sec_frames = 0;
     double sec_t = start;
+    const double stall_every = getenv("STRESS_STALL") ? atof(getenv("STRESS_STALL")) : 0;
+    double next_stall = start + stall_every;
     for (MSG msg; now_s() - start < seconds; ++frames, ++sec_frames) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        if (stall_every > 0 && now_s() >= next_stall) {
+            Sleep(500);
+            next_stall += stall_every;
+            next = now_s();
+        }
         if (now_s() - sec_t >= 1) {  // one line per second, so fps can be read against what else was running
             printf("%5.0f s  %5.1f fps\n", now_s() - start, sec_frames / (now_s() - sec_t));
             fflush(stdout);

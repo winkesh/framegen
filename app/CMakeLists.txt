@@ -30,7 +30,7 @@ foreach(target framegen framegen_gui)
                                              $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xcompiler=/Zc:preprocessor>)
     target_compile_definitions(${target} PRIVATE ${DEFS})
     target_include_directories(${target} PRIVATE ${TRT_ROOT}/include)
-    target_link_libraries(${target} PRIVATE d3d11 d2d1 dwrite dxgi dwmapi shell32 windowsapp CUDA::cudart_static ${TRT_ROOT}/lib/nvinfer_10.lib)
+    target_link_libraries(${target} PRIVATE d3d11 d2d1 dwrite dxgi dwmapi shell32 pdh windowsapp CUDA::cudart_static ${TRT_ROOT}/lib/nvinfer_10.lib)
 endforeach()
 
 set(DIST ${CMAKE_CURRENT_SOURCE_DIR}/../dist/Framegen)

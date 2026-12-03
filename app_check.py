@@ -28,6 +28,12 @@ for path in gens:
         ref = at(x0, x1, *flows(x0, x1), t)[..., :H, :]
     ref = (ref.clamp(0, 1) * 255).round().byte()[0].permute(1, 2, 0).cpu().numpy()
     app = gen[..., :3]
-    blend = ((1 - t) * a[..., :3] + t * b[..., :3]).round().astype(np.uint8)
+    blend = ((1 - t) * a[..., :3] / 255 + t * b[..., :3] / 255) * 255
+    blend = np.floor(blend + 0.5).astype(np.uint8)  # the warp kernel's to_u8 rounding
+    still = np.fromfile(base + "_still.u8", np.uint8).reshape(H, W).astype(bool) if glob.glob(base + "_still.u8") else None
+    if still is not None:  # still pixels are the plain blend in the app (gen.cu), so in the reference too
+        ref[still] = blend[still]
     print(f"{path}: t={t:.3f}  app vs PyTorch {psnr(app, ref):.2f} dB, max diff {np.abs(app.astype(int) - ref).max()}, "
-          f"alpha {np.unique(gen[..., 3])}; for scale: app vs blend {psnr(app, blend):.2f} dB, A vs B {psnr(a[..., :3], b[..., :3]):.2f} dB")
+          f"alpha {np.unique(gen[..., 3])}; for scale: app vs blend {psnr(app, blend):.2f} dB, A vs B {psnr(a[..., :3], b[..., :3]):.2f} dB"
+          + (f"; still pixels {100 * still.mean():.1f}%, app vs blend there: max diff "
+             f"{np.abs(app[still].astype(int) - blend[still]).max() if still.any() else 0}" if still is not None else ""))
