@@ -4,11 +4,17 @@ Our own frame generation (frame interpolation) for an **RTX 3050 6GB Laptop GPU*
 needs an RTX 40 card, so this builds the same idea from scratch: take two real game frames, predict the one in
 between, and show it, doubling the frame rate.
 
-**Where it stands (2026-11-01):** a 3.7M-parameter optical-flow network, fine-tuned on game footage, generates a
-1080p in-between frame in **4.87 ms** on the 3050 (TensorRT fp32 + our fused CUDA kernel), and an estimated
-**~2.6 ms** in fp16 (TensorRT 10). The network alone is 2.07 ms; the tail adds about 0.5 ms. It beats the classical
-optical-flow baseline (DIS) on 5 of 6 held-out game clips, and roughly matches full-resolution RIFE 4.25, which
-takes 131 ms. Next step: the real-time **Windows capture + overlay app** (see [WINDOWS_SETUP.md](WINDOWS_SETUP.md)).
+**Where it stands (2026-12):** a working Windows app, **Framegen**. It captures any game window and shows 1–3
+generated frames per real one (2x / 3x / 4x), e.g. a game capped at 30 fps shown at 120. On the RTX 3050 Laptop a
+generated frame costs about 2.5–3 ms (a 1.4M-parameter flow network in TensorRT fp16 at 1/4 resolution, plus a CUDA
+warp). Played for hours in COD, AC Black Flag Resynced and Cyberpunk 2077 at 30 → 120 fps, 27.8 ms from a real frame
+to the screen, 71–74 °C with a GPU clock cap and no thermal throttling.
+
+## Download
+
+**[Framegen for Windows (latest release)](https://github.com/winkesh/framegen/releases/latest)**: unzip and run
+`Framegen.exe`, then press Ctrl+Alt+F in a game. Needs an NVIDIA RTX 30/40/50 GPU, an NVIDIA driver from 580 on, and
+the game in borderless 1920×1080. The README inside the zip covers fps caps, multipliers and the clock cap.
 
 ## How it works
 
@@ -119,9 +125,19 @@ it isn't worth it.
     of fp32. Flow differences appear only in flat regions, where flow is ill-defined.
 - Lesson: judge precision by frame PSNR against the real frame, not by the maximum flow difference.
 
-### Stage 4: real-time app (next, Windows)
+### Stage 4: real-time app (Windows)
 A capture + overlay app in the style of Lossless Scaling. It injects nothing into the game, so it is anti-cheat
 safe, and works with any graphics API. Plan, installs and build order: [WINDOWS_SETUP.md](WINDOWS_SETUP.md).
+Built in steps, each measured before the next:
+- Windows.Graphics.Capture → our D3D11 textures read and written in place by CUDA → TensorRT flow net → warp kernel →
+  a borderless, topmost, click-through overlay. Pass-through adds no measurable latency; the network runs at REALTIME
+  GPU priority so it isn't queued behind the game.
+- Faster nets: LeakyReLU (TensorRT fuses it; PReLU was 19% of the engine), 3/4 width, 4-conv blocks. The default
+  "Cool" model is also trained to show a clean frame at scene cuts instead of a ghost (cuts 16 → 40 dB vs a clean frame).
+- 3x / 4x from one network run (the t = ½ flow scaled to t = ¼, ¾), an automatic multiplier and standby, scene-cut and
+  game-stall fallbacks, a static-HUD mask (still pixels are never warped: HUD regions 29.6 → 44.5 dB).
+- A GPU clock cap while on (COD: 55 W / 87 °C throttling → 36 W / 75 °C), a clock test, power test, and a log of GPU,
+  CPU, RAM and every game stall. App source: `app/`; portable package: `app/make_portable.ps1`.
 
 ## Files
 

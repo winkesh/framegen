@@ -7,7 +7,7 @@
 //   on the 3050). The cost is split over `draws` full-screen draws: one giant draw lets the GPU switch to other work
 //   (framegen) only every ~14 ms, which real games, made of many smaller draws, don't do.
 //   STRESS_STALL=N freezes the game for 0.5 s every N seconds, like Cyberpunk's streaming stalls (the scene keeps
-//   moving meanwhile, so the frame after a stall jumps).
+//   moving meanwhile, so the frame after a stall jumps). STRESS_EXTRA_PX=N makes the window N px wider than 1920.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -64,11 +64,12 @@ int main(int argc, char** argv) try {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"framegen_stress";
     RegisterClassExW(&wc);
-    HWND w = CreateWindowExW(0, wc.lpszClassName, L"framegen stress", WS_POPUP | WS_VISIBLE, 0, 0, 1920, 1080, nullptr,
+    const int W = 1920 + (getenv("STRESS_EXTRA_PX") ? atoi(getenv("STRESS_EXTRA_PX")) : 0);  // e.g. 1 = 1921 wide, like Lunar Client
+    HWND w = CreateWindowExW(0, wc.lpszClassName, L"framegen stress", WS_POPUP | WS_VISIBLE, 0, 0, W, 1080, nullptr,
                              nullptr, wc.hInstance, nullptr);
 
     DXGI_SWAP_CHAIN_DESC1 sd{};
-    sd.Width = 1920;
+    sd.Width = W;
     sd.Height = 1080;
     sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     sd.SampleDesc.Count = 1;

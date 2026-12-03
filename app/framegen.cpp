@@ -719,10 +719,15 @@ static bool run(HWND game, const Opts& o) {
     auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     wgc::GraphicsCaptureItem item{nullptr};
     winrt::check_hresult(interop->CreateForWindow(game, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item)));
-    const auto size = item.Size();
-    if (generating && (size.Width != 1920 || size.Height != 1080)) {
+    // Launchers often make a "borderless" window a pixel or two bigger than the screen (Lunar Client: 1921x1080) so
+    // Windows won't treat it as exclusive fullscreen. Up to 16 px over, we use its top-left 1920x1080 (the rest is
+    // off-screen anyway). item_size is what Windows captures; size is what we work with.
+    const auto item_size = item.Size();
+    const bool near_1080p = item_size.Width >= 1920 && item_size.Width <= 1936 && item_size.Height >= 1080 && item_size.Height <= 1096;
+    const winrt::Windows::Graphics::SizeInt32 size = near_1080p ? winrt::Windows::Graphics::SizeInt32{1920, 1080} : item_size;
+    if (generating && !near_1080p) {
         say("\"%s\" is %dx%d; the engine needs 1920x1080 (set the game to borderless/fullscreen 1920x1080)\n",
-               utf8(title).c_str(), size.Width, size.Height);
+               utf8(title).c_str(), item_size.Width, item_size.Height);
         notify(L"This window isn't 1920x1080. Set the game to borderless or fullscreen at 1920x1080, then press Ctrl+Alt+F.");
         return false;
     }
@@ -821,6 +826,8 @@ static bool run(HWND game, const Opts& o) {
     };
     set_badge(generating ? L"Framegen on" : L"Framegen pass-through");
 
+    if (item_size.Width != size.Width || item_size.Height != size.Height)
+        say("  the window is %dx%d: using its top-left 1920x1080\n", item_size.Width, item_size.Height);
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm);
@@ -833,7 +840,7 @@ static bool run(HWND game, const Opts& o) {
     if (SUCCEEDED(SHQueryUserNotificationState(&qs)) && qs == QUNS_RUNNING_D3D_FULL_SCREEN)
         say("  warning: Windows reports exclusive fullscreen; if the badge doesn't show, set the game to borderless\n");
 
-    auto pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(rtdev, FMT, 2, size);
+    auto pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(rtdev, FMT, 2, item_size);
     auto session = pool.CreateCaptureSession(item);
     session.IsCursorCaptureEnabled(false);
     try { session.IsBorderRequired(false); } catch (...) {}
@@ -1146,7 +1153,7 @@ static bool run(HWND game, const Opts& o) {
             frame.Close();
             continue;
         }
-        if (const auto cs = frame.ContentSize(); generating && (cs.Width != size.Width || cs.Height != size.Height)) {
+        if (const auto cs = frame.ContentSize(); generating && (cs.Width != item_size.Width || cs.Height != item_size.Height)) {
             say("the window changed to %dx%d; turning off (the engine needs 1920x1080)\n", cs.Width, cs.Height);
             notify(L"The game left 1920x1080, so Framegen turned off.");
             frame.Close();
